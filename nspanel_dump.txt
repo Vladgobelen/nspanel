@@ -1,0 +1,5962 @@
+=== FILE: build.sh ===
+```
+#!/bin/bash
+# build.sh — сборка nspanel.
+# Использование:
+#   ./build.sh           — release
+#   ./build.sh debug     — debug
+#   ./build.sh run       — release + запуск
+#   ./build.sh debug-run — debug + запуск
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+
+MODE="${1:-release}"
+
+case "$MODE" in
+    release)
+        CARGO_FLAGS="--release"
+        RUN=0
+        ;;
+    debug)
+        CARGO_FLAGS=""
+        RUN=0
+        ;;
+    run)
+        CARGO_FLAGS="--release"
+        RUN=1
+        ;;
+    debug-run)
+        CARGO_FLAGS=""
+        RUN=1
+        ;;
+    *)
+        echo "Usage: $0 [release|debug|run|debug-run]"
+        exit 1
+        ;;
+esac
+
+echo "════════════════════════════════════════════════════════"
+echo "  Building nspanel ($MODE)"
+echo "════════════════════════════════════════════════════════"
+
+if ! cargo build $CARGO_FLAGS; then
+    echo "❌ nspanel: FAILED"
+    exit 1
+fi
+
+echo "✅ nspanel: OK"
+
+if [ "$MODE" = "release" ] || [ "$MODE" = "run" ]; then
+    BIN="$SCRIPT_DIR/target/release/nspanel"
+else
+    BIN="$SCRIPT_DIR/target/debug/nspanel"
+fi
+
+echo ""
+echo "Binary: $BIN"
+
+if [ "$RUN" = "1" ]; then
+    echo ""
+    echo "════════════════════════════════════════════════════════"
+    echo "  Running nspanel"
+    echo "════════════════════════════════════════════════════════"
+    "$BIN"
+fi
+```
+
+=== FILE: Cargo.toml ===
+```
+[package]
+name = "nspanel"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+nstk = { path = "../nstk" }
+x11rb = { version = "0.14", features = ["allow-unsafe-code"] }
+chrono = "0.4.45"
+mlua = { version = "0.12.2", features = ["lua54", "vendored"] }
+nix = { version = "0.31.3", features = ["poll", "socket", "user"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+png = "0.18.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+```
+
+=== FILE: src/app/events/button.rs ===
+```
+//! `ButtonPress` / `ButtonRelease`.
+
+use x11rb::protocol::xproto::{ButtonPressEvent, ButtonReleaseEvent};
+
+use crate::app::runtime::Runtime;
+use crate::widget::{EventResult, WidgetEvent};
+
+pub fn handle_press(
+    rt: &mut Runtime,
+    e: ButtonPressEvent,
+) -> Result<EventResult, Box<dyn std::error::Error>> {
+    let main_id = rt.panel.root.window_id();
+    if Some(e.event) != main_id {
+        return Ok(EventResult::None);
+    }
+
+    let x = e.root_x as i32;
+    let y = e.root_y as i32;
+    let button = e.detail;
+
+    Ok(rt.panel.dispatch(
+        WidgetEvent::Click { x, y, root_x: x, root_y: y, button },
+        &rt.theme,
+    ))
+}
+
+pub fn handle_release(
+    rt: &mut Runtime,
+    e: ButtonReleaseEvent,
+) -> Result<EventResult, Box<dyn std::error::Error>> {
+    let main_id = rt.panel.root.window_id();
+    if Some(e.event) != main_id {
+        return Ok(EventResult::None);
+    }
+
+    let x = e.root_x as i32;
+    let y = e.root_y as i32;
+    let button = e.detail;
+
+    Ok(rt.panel.dispatch(
+        WidgetEvent::Release { x, y, root_x: x, root_y: y, button },
+        &rt.theme,
+    ))
+}
+```
+
+=== FILE: src/app/events/configure.rs ===
+```
+//! `ConfigureNotify`.
+
+use x11rb::protocol::xproto::ConfigureNotifyEvent;
+
+use nstk::field::Invalidate;
+
+use crate::app::runtime::Runtime;
+use crate::widget::EventResult;
+
+pub fn handle(
+    rt: &mut Runtime,
+    e: ConfigureNotifyEvent,
+) -> Result<EventResult, Box<dyn std::error::Error>> {
+    let main_id = rt.panel.root.window_id();
+    if Some(e.event) != main_id {
+        return Ok(EventResult::None);
+    }
+
+    let x = e.x as i32;
+    let y = e.y as i32;
+    let w = e.width as i32;
+    let h = e.height as i32;
+
+    rt.panel.root.sync_geometry(x, y, w, h);
+    rt.panel.invalidate(Invalidate::Recursive);
+    Ok(EventResult::Handled)
+}
+```
+
+=== FILE: src/app/events/expose.rs ===
+```
+//! `Expose` / `LeaveWindow`.
+
+use x11rb::protocol::xproto::{ExposeEvent, LeaveNotifyEvent};
+
+use nstk::field::Invalidate;
+
+use crate::app::runtime::Runtime;
+use crate::widget::EventResult;
+
+pub fn handle(
+    rt: &mut Runtime,
+    e: ExposeEvent,
+) -> Result<EventResult, Box<dyn std::error::Error>> {
+    let main_id = rt.panel.root.window_id();
+    if Some(e.window) == main_id {
+        rt.panel.invalidate(Invalidate::Recursive);
+        Ok(EventResult::Handled)
+    } else {
+        Ok(EventResult::None)
+    }
+}
+
+pub fn handle_leave(
+    rt: &mut Runtime,
+    e: LeaveNotifyEvent,
+) -> Result<EventResult, Box<dyn std::error::Error>> {
+    let main_id = rt.panel.root.window_id();
+    if Some(e.event) != main_id {
+        return Ok(EventResult::None);
+    }
+
+    if rt.panel.clear_hover() {
+        rt.panel.invalidate(Invalidate::SelfOnly);
+        Ok(EventResult::Handled)
+    } else {
+        Ok(EventResult::None)
+    }
+}
+```
+
+=== FILE: src/app/events/mod.rs ===
+```
+//! Обработка X11-событий панели.
+
+pub mod button;
+pub mod configure;
+pub mod expose;
+pub mod motion;
+
+use crate::app::runtime::Runtime;
+use crate::widget::EventResult;
+
+pub fn handle_x11_event(
+    rt: &mut Runtime,
+    ev: x11rb::protocol::Event,
+) -> Result<EventResult, Box<dyn std::error::Error>> {
+    use x11rb::protocol::Event;
+
+    match ev {
+        Event::Expose(e) => expose::handle(rt, e),
+        Event::LeaveNotify(e) => expose::handle_leave(rt, e),
+        Event::ConfigureNotify(e) => configure::handle(rt, e),
+        Event::ButtonPress(e) => button::handle_press(rt, e),
+        Event::ButtonRelease(e) => button::handle_release(rt, e),
+        Event::MotionNotify(e) => motion::handle(rt, e),
+        _ => Ok(EventResult::None),
+    }
+}
+```
+
+=== FILE: src/app/events/motion.rs ===
+```
+//! `MotionNotify`.
+
+use x11rb::protocol::xproto::MotionNotifyEvent;
+
+use crate::app::runtime::Runtime;
+use crate::widget::{EventResult, WidgetEvent};
+
+pub fn handle(
+    rt: &mut Runtime,
+    e: MotionNotifyEvent,
+) -> Result<EventResult, Box<dyn std::error::Error>> {
+    let main_id = rt.panel.root.window_id();
+    if Some(e.event) != main_id {
+        return Ok(EventResult::None);
+    }
+
+    let x = e.root_x as i32;
+    let y = e.root_y as i32;
+
+    Ok(rt.panel.dispatch(
+        WidgetEvent::Hover { x, y, root_x: x, root_y: y },
+        &rt.theme,
+    ))
+}
+```
+
+=== FILE: src/app/geometry.rs ===
+```
+//! Геометрия панели: прямоугольник окна и ближайший край.
+//!
+//! Одна ответственность: превратить `PanelPosition` + размеры экрана
+//! в `Rect` (позиция/размер окна панели) и определить ближайший край
+//! к центру прямоугольника (для drag панели — следующий этап).
+//!
+//! Никаких зависимостей от `Panel`, `X11`, сокетов и событий — только
+//! `PanelPosition` и `Rect`. Всё тестируется в изоляции.
+//!
+//! ## Чего здесь НЕТ
+//!
+//! - `panel_buf_size` — это `Field` (nstk сам создаёт буфер
+//!   `root.buf` при `window_with_type`/`resize_buffer`);
+//! - `panel_rect_for` — есть (для `Runtime::setup`).
+
+use nstk::Rect;
+
+use crate::panel::PanelPosition;
+
+/// Прямоугольник панели для заданной позиции и толщины.
+///
+/// `thickness` — толщина панели (высота для top/bottom, ширина для
+/// left/right). `sw`, `sh` — размеры экрана.
+pub fn panel_rect_for(position: PanelPosition, thickness: i32, sw: i32, sh: i32) -> Rect {
+    match position {
+        PanelPosition::Top => Rect::new(0, 0, sw, thickness),
+        PanelPosition::Bottom => Rect::new(0, sh - thickness, sw, thickness),
+        PanelPosition::Left => Rect::new(0, 0, thickness, sh),
+        PanelPosition::Right => Rect::new(sw - thickness, 0, thickness, sh),
+    }
+}
+
+/// Ближайший край экрана к центру прямоугольника.
+///
+/// Используется после перетаскивания панели: панель «прилипает» к
+/// тому краю, к которому её центр ближе всего.
+///
+/// Пока не используется (drag панели — следующий этап). Оставлен
+/// для будущего.
+pub fn nearest_edge(area: Rect, sw: i32, sh: i32) -> PanelPosition {
+    let cx = area.x + area.w / 2;
+    let cy = area.y + area.h / 2;
+    let d_top = cy;
+    let d_bottom = sh - cy;
+    let d_left = cx;
+    let d_right = sw - cx;
+    let min = d_top.min(d_bottom).min(d_left).min(d_right);
+    if min == d_top {
+        PanelPosition::Top
+    } else if min == d_bottom {
+        PanelPosition::Bottom
+    } else if min == d_left {
+        PanelPosition::Left
+    } else {
+        PanelPosition::Right
+    }
+}
+
+/// Строковое имя позиции для сохранения в `config.lua`.
+pub fn position_str(p: PanelPosition) -> &'static str {
+    match p {
+        PanelPosition::Top => "top",
+        PanelPosition::Bottom => "bottom",
+        PanelPosition::Left => "left",
+        PanelPosition::Right => "right",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_top() {
+        let r = panel_rect_for(PanelPosition::Top, 32, 1920, 1080);
+        assert_eq!(r, Rect::new(0, 0, 1920, 32));
+    }
+
+    #[test]
+    fn rect_bottom() {
+        let r = panel_rect_for(PanelPosition::Bottom, 32, 1920, 1080);
+        assert_eq!(r, Rect::new(0, 1048, 1920, 32));
+    }
+
+    #[test]
+    fn rect_left() {
+        let r = panel_rect_for(PanelPosition::Left, 32, 1920, 1080);
+        assert_eq!(r, Rect::new(0, 0, 32, 1080));
+    }
+
+    #[test]
+    fn rect_right() {
+        let r = panel_rect_for(PanelPosition::Right, 32, 1920, 1080);
+        assert_eq!(r, Rect::new(1888, 0, 32, 1080));
+    }
+
+    #[test]
+    fn nearest_edge_top() {
+        let area = Rect::new(500, 0, 800, 32);
+        assert_eq!(
+            nearest_edge(area, 1920, 1080),
+            PanelPosition::Top
+        );
+    }
+
+    #[test]
+    fn nearest_edge_bottom() {
+        let area = Rect::new(500, 1048, 800, 32);
+        assert_eq!(
+            nearest_edge(area, 1920, 1080),
+            PanelPosition::Bottom
+        );
+    }
+
+    #[test]
+    fn nearest_edge_left() {
+        let area = Rect::new(0, 400, 32, 200);
+        assert_eq!(
+            nearest_edge(area, 1920, 1080),
+            PanelPosition::Left
+        );
+    }
+
+    #[test]
+    fn nearest_edge_right() {
+        let area = Rect::new(1888, 400, 32, 200);
+        assert_eq!(
+            nearest_edge(area, 1920, 1080),
+            PanelPosition::Right
+        );
+    }
+
+    #[test]
+    fn position_str_roundtrip() {
+        assert_eq!(position_str(PanelPosition::Top), "top");
+        assert_eq!(position_str(PanelPosition::Bottom), "bottom");
+        assert_eq!(position_str(PanelPosition::Left), "left");
+        assert_eq!(position_str(PanelPosition::Right), "right");
+    }
+}
+```
+
+=== FILE: src/app/loop.rs ===
+```
+//! Poll-цикл панели.
+
+use std::collections::HashMap;
+use std::os::fd::BorrowedFd;
+use std::time::Instant;
+
+use nix::poll::{poll, PollFd, PollFlags};
+
+use nstk::field::Invalidate;
+use nstk::geometry::Rect;
+
+use crate::app::geometry::{nearest_edge, panel_rect_for, position_str};
+use crate::app::poll::timeout_opt;
+use crate::app::reconnect::{initial_connect, maybe_reconnect};
+use crate::app::runtime::{Popup, Runtime};
+use crate::app::sockets::handle_sockets;
+use crate::bridge::ipc::UnixStreamClient;
+use crate::panel::PanelPosition;
+use crate::widget::{EventResult, WidgetEvent};
+
+pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sockets: HashMap<String, UnixStreamClient> = HashMap::new();
+    let mut reconnect_at = initial_connect(rt, &mut sockets);
+
+    rt.panel.render(&rt.theme);
+    rt.panel.set_locked_state(rt.panel_locked, rt.widgets_locked);
+
+    let mut dragging_panel = false;
+
+    loop {
+        let x11_fd = rt.x11.as_raw_fd();
+        let mut fds: Vec<PollFd> = Vec::with_capacity(1 + sockets.len());
+        fds.push(PollFd::new(
+            unsafe { BorrowedFd::borrow_raw(x11_fd) },
+            PollFlags::POLLIN,
+        ));
+        let socket_ids: Vec<String> = sockets.keys().cloned().collect();
+        for id in &socket_ids {
+            if let Some(s) = sockets.get(id) {
+                fds.push(PollFd::new(
+                    unsafe { BorrowedFd::borrow_raw(s.as_raw_fd()) },
+                    PollFlags::POLLIN,
+                ));
+            }
+        }
+
+        let mut deadline: Option<Instant> = rt.panel.next_tick();
+        if let Some(t) = reconnect_at {
+            deadline = Some(match deadline {
+                Some(d) => d.min(t),
+                None => t,
+            });
+        }
+        let poll_timeout = timeout_opt(deadline);
+
+        match poll(&mut fds, poll_timeout) {
+            Ok(0) => {}
+            Ok(_) => {
+                if fds[0]
+                    .revents()
+                    .map(|r| r.contains(PollFlags::POLLIN))
+                    .unwrap_or(false)
+                {
+                    handle_x11_events(rt, &mut dragging_panel)?;
+                }
+
+                let socket_ready = fds[1..].iter().any(|fd| {
+                    fd.revents()
+                        .map(|r| r.contains(PollFlags::POLLIN))
+                        .unwrap_or(false)
+                });
+                if socket_ready {
+                    if handle_sockets(rt, &mut sockets) {
+                        rt.panel.render(&rt.theme);
+                    }
+                }
+            }
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(format!("poll failed: {e}").into()),
+        }
+
+        reconnect_at =
+            maybe_reconnect(rt, &mut sockets, reconnect_at, Instant::now());
+
+        let now = Instant::now();
+        if rt.panel.tick_timers(now, &rt.theme) {
+            rt.panel.render(&rt.theme);
+        }
+
+        if let Some(Popup::Field(p)) = rt.popup.as_mut() {
+            if p.is_dirty() {
+                p.render(&rt.theme);
+                p.clear_dirty();
+            }
+        }
+    }
+}
+
+fn apply_panel_edge(rt: &mut Runtime, edge: PanelPosition) {
+    if rt.panel.position == edge {
+        return;
+    }
+
+    let thickness = rt.config.panel.height as i32;
+    let rect = panel_rect_for(edge, thickness, rt.screen_w, rt.screen_h);
+    let (tl, tr, br, bl) = match edge {
+        PanelPosition::Top => (0, 0, 6, 6),
+        PanelPosition::Bottom => (6, 6, 0, 0),
+        PanelPosition::Right => (6, 0, 0, 6),
+        PanelPosition::Left => (0, 6, 6, 0),
+    };
+
+    rt.panel.root.set_position(rect.x, rect.y);
+    rt.panel.root.set_size(rect.w, rect.h);
+    rt.panel.root.set_border_radius_each(tl, tr, br, bl);
+    rt.panel.panel_field_mut().set_border_radius_each(tl, tr, br, bl);
+
+    rt.panel.root.layout(Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h));
+
+    rt.panel.position = edge;
+    rt.position = edge;
+    let vertical = rt.panel.is_vertical();
+    let panel_len = rt.panel.panel_len();
+    let panel_thick = rt.panel.panel_thickness();
+
+    {
+        let panel_idx = rt.panel.panel_idx;
+        let children = &mut rt.panel.root.children[panel_idx].children;
+        for (i, w) in rt.panel.widgets.iter_mut().enumerate() {
+            if let Some(field) = children.get_mut(i) {
+                **field = nstk::Field::new(0, 0, 1, 1);
+                field.set_draggable(true);
+                field.set_drag_button(1);
+                if rt.widgets_locked {
+                    field.lock_drag();
+                } else {
+                    field.unlock_drag();
+                }
+                w.set_panel_position(edge, field, &rt.theme);
+                w.refresh_size(field, panel_len, panel_thick, vertical);
+                w.render(field, &rt.theme);
+            }
+        }
+    }
+
+    rt.panel.reflow();
+    rt.panel.root.layout(Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h));
+    rt.panel.root.invalidate(Invalidate::Recursive);
+}
+
+fn set_panel_strut(rt: &mut Runtime, edge: PanelPosition) {
+    let thickness = rt.config.panel.height as u32;
+    let (strut_edge, length) = match edge {
+        PanelPosition::Top => (2u32, rt.screen_w as u32),
+        PanelPosition::Bottom => (3, rt.screen_w as u32),
+        PanelPosition::Left => (0, rt.screen_h as u32),
+        PanelPosition::Right => (1, rt.screen_h as u32),
+    };
+    let _ = rt.panel.root.set_strut(strut_edge, thickness, length);
+}
+
+fn has_interactive_widget_at(rt: &Runtime, lx: i32, ly: i32) -> bool {
+    let pf = rt.panel.panel_field();
+    for (i, child) in pf.children.iter().enumerate() {
+        if i >= rt.panel.widgets.len() {
+            break;
+        }
+        // Виджет '0' (оверлей панели на layer == 1) не мешает таскать панель за пустое место
+        if rt.panel.widgets[i].layer() == 1 {
+            continue;
+        }
+        if child.visible && child.rect().contains(lx, ly) {
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_x11_events(
+    rt: &mut Runtime,
+    dragging_panel: &mut bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::protocol::Event;
+
+    while let Some(ev) = rt.x11.poll_event()? {
+        // 1. Попап — первым.
+        if rt.popup.is_some() {
+            if let Event::ButtonPress(e) = &ev {
+                let rx = e.root_x as i32;
+                let ry = e.root_y as i32;
+                let inside = match rt.popup.as_ref() {
+                    Some(Popup::Menu(m)) => m.contains(rx, ry),
+                    Some(Popup::Field(p)) => {
+                        let (px, py) = (p.x, p.y);
+                        rx >= px && rx < px + p.w && ry >= py && ry < ry + p.h
+                    }
+                    None => false,
+                };
+                if !inside {
+                    rt.popup = None;
+                    apply_menu_action(rt);
+                    continue;
+                }
+            }
+
+            let mut handled = false;
+            let mut closed = false;
+
+            match rt.popup.as_mut() {
+                Some(Popup::Menu(menu)) => {
+                    if menu.handle_event(&ev, &rt.theme) {
+                        handled = true;
+                        closed = !menu.is_open();
+                    }
+                }
+                Some(Popup::Field(p)) => {
+                    let pid = p.window_id();
+                    let is_popup_event = match &ev {
+                        Event::ButtonPress(e) => Some(e.event) == pid,
+                        Event::MotionNotify(e) => Some(e.event) == pid,
+                        Event::ButtonRelease(e) => Some(e.event) == pid,
+                        Event::Expose(e) => Some(e.window) == pid,
+                        _ => false,
+                    };
+                    if is_popup_event {
+                        match &ev {
+                            Event::ButtonPress(e) => {
+                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                let (lx, ly) = (ax - p.x, ay - p.y);
+                                let is_drag = p.handle_press(lx, ly, e.detail);
+                                if !is_drag {
+                                    p.handle_click(lx, ly, e.detail);
+                                }
+                            }
+                            Event::MotionNotify(e) => {
+                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                let (lx, ly) = (ax - p.x, ay - p.y);
+                                p.handle_motion(0, 0, ax, ay);
+                                p.handle_hover(lx, ly);
+                            }
+                            Event::ButtonRelease(e) => {
+                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                p.handle_release(e.detail, ax, ay, Some(&rt.theme));
+                            }
+                            Event::Expose(e) => {
+                                if Some(e.window) == pid {
+                                    p.invalidate(Invalidate::Recursive);
+                                }
+                            }
+                            _ => {}
+                        }
+                        handled = true;
+                    }
+                }
+                None => {}
+            }
+
+            if handled {
+                if closed {
+                    rt.popup = None;
+                    apply_menu_action(rt);
+                }
+                continue;
+            }
+        }
+
+        // 2. Drag виджета.
+        let mut widget_drag_handled = false;
+
+        match &ev {
+            Event::ButtonPress(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                if Some(e.event) == rt.panel.root.window_id() {
+                    if rt.panel.handle_press(x, y, e.detail) {
+                        if let Some(id) = rt.panel.root.window_id() {
+                            let _ = rt.x11.grab_pointer(id);
+                        }
+                        rt.panel.root.invalidate(Invalidate::Recursive);
+                        widget_drag_handled = true;
+                    }
+                }
+            }
+            Event::MotionNotify(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                if rt.panel.widget_drag.is_some() {
+                    if rt.panel.handle_motion(x, y) {
+                        rt.panel.root.invalidate(Invalidate::Recursive);
+                    }
+                    widget_drag_handled = true;
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if rt.panel.widget_drag.is_some() {
+                    let x = e.root_x as i32;
+                    let y = e.root_y as i32;
+
+                    if let Some(prefs) = rt.panel.handle_release(x, y) {
+                        rt.panel.reflow();
+                        if let Err(err) = rt.config.widgets.save_all(&prefs) {
+                            eprintln!("[drag-release] save_all FAILED: {err}");
+                        }
+                    }
+
+                    let _ = rt.x11.ungrab_pointer();
+                    rt.panel.root.invalidate(Invalidate::Recursive);
+                    widget_drag_handled = true;
+                }
+            }
+            _ => {}
+        }
+
+        if widget_drag_handled {
+            if rt.panel.is_dirty() {
+                let rect = Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
+                rt.panel.root.layout(rect);
+                rt.panel.render(&rt.theme);
+                rt.panel.root.clear_dirty();
+            }
+            continue;
+        }
+
+        // 3. Перетаскивание самой Dock-панели к краям экрана.
+        match &ev {
+            Event::ButtonPress(e) => {
+                if Some(e.event) == rt.panel.root.window_id()
+                    && e.detail == 1
+                    && !rt.panel_locked
+                {
+                    let lx = e.root_x as i32 - rt.panel.area().x;
+                    let ly = e.root_y as i32 - rt.panel.area().y;
+                    if !has_interactive_widget_at(rt, lx, ly) {
+                        *dragging_panel = true;
+                        let _ = rt.panel.root.clear_strut();
+                        if let Some(id) = rt.panel.root.window_id() {
+                            let _ = rt.x11.grab_pointer(id);
+                        }
+                        continue;
+                    }
+                }
+            }
+            Event::MotionNotify(e) => {
+                if *dragging_panel {
+                    let rx = e.root_x as i32;
+                    let ry = e.root_y as i32;
+                    let cursor_rect = Rect::new(rx, ry, 1, 1);
+                    let edge = nearest_edge(cursor_rect, rt.screen_w, rt.screen_h);
+                    apply_panel_edge(rt, edge);
+                    rt.panel.render(&rt.theme);
+                    rt.panel.root.clear_dirty();
+                    continue;
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if *dragging_panel && e.detail == 1 {
+                    *dragging_panel = false;
+                    let _ = rt.x11.ungrab_pointer();
+                    let rx = e.root_x as i32;
+                    let ry = e.root_y as i32;
+                    let cursor_rect = Rect::new(rx, ry, 1, 1);
+                    let edge = nearest_edge(cursor_rect, rt.screen_w, rt.screen_h);
+                    apply_panel_edge(rt, edge);
+                    set_panel_strut(rt, edge);
+                    let pos_str = position_str(edge);
+                    if let Err(err) = rt.config.save_panel_position(pos_str) {
+                        eprintln!("[config] save_panel_position error: {err}");
+                    }
+                    rt.panel.render(&rt.theme);
+                    rt.panel.root.clear_dirty();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        // 4. Обычные события — виджетам через Panel::dispatch.
+        let widget_result = match &ev {
+            Event::ButtonPress(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                Some(rt.panel.dispatch(
+                    WidgetEvent::Click { x, y, root_x: x, root_y: y, button: e.detail },
+                    &rt.theme,
+                ))
+            }
+            Event::ButtonRelease(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                Some(rt.panel.dispatch(
+                    WidgetEvent::Release { x, y, root_x: x, root_y: y, button: e.detail },
+                    &rt.theme,
+                ))
+            }
+            Event::MotionNotify(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                Some(rt.panel.dispatch(
+                    WidgetEvent::Hover { x, y, root_x: x, root_y: y },
+                    &rt.theme,
+                ))
+            }
+            Event::LeaveNotify(_) => Some(rt.panel.dispatch(WidgetEvent::HoverLeave, &rt.theme)),
+            _ => None,
+        };
+
+        if let Some(result) = widget_result {
+            match result {
+                EventResult::OpenMenu(menu) => {
+                    rt.popup = Some(Popup::Menu(menu));
+                }
+                EventResult::OpenPopup(field) => {
+                    rt.popup = Some(Popup::Field(field));
+                }
+                EventResult::ClosePopup => {
+                    rt.popup = None;
+                }
+                EventResult::Quit => std::process::exit(0),
+                r if r.needs_render() => {
+                    rt.panel.render(&rt.theme);
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Expose / Configure для root.
+        if let Event::Expose(e) = &ev {
+            if Some(e.window) == rt.panel.root.window_id() {
+                rt.panel.root.invalidate(Invalidate::Recursive);
+            }
+        }
+        if let Event::ConfigureNotify(e) = &ev {
+            if Some(e.window) == rt.panel.root.window_id() && !*dragging_panel {
+                rt.panel.root.sync_geometry(
+                    e.x as i32, e.y as i32, e.width as i32, e.height as i32,
+                );
+                rt.panel.refresh_sizes();
+            }
+        }
+
+        if rt.panel.is_dirty() {
+            let rect = Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
+            rt.panel.root.layout(rect);
+            rt.panel.render(&rt.theme);
+            rt.panel.root.clear_dirty();
+        }
+    }
+    Ok(())
+}
+
+fn apply_menu_action(rt: &mut Runtime) {
+    let mut a = rt.menu_action.borrow_mut();
+    if a.toggle_panel_lock {
+        rt.panel_locked = !rt.panel_locked;
+        if rt.panel_locked {
+            rt.panel.root.lock_drag();
+        } else {
+            rt.panel.root.unlock_drag();
+        }
+        rt.panel
+            .set_locked_state(rt.panel_locked, rt.widgets_locked);
+        let _ = rt
+            .config
+            .save_locked_state(rt.panel_locked, rt.widgets_locked);
+        a.toggle_panel_lock = false;
+    }
+    if a.toggle_widgets_lock {
+        rt.widgets_locked = !rt.widgets_locked;
+        rt.panel.widgets_locked = rt.widgets_locked;
+        rt.panel
+            .set_locked_state(rt.panel_locked, rt.widgets_locked);
+        let _ = rt
+            .config
+            .save_locked_state(rt.panel_locked, rt.widgets_locked);
+        a.toggle_widgets_lock = false;
+    }
+}
+
+```
+
+=== FILE: src/app/mod.rs ===
+```
+//! Приложение: точка входа, runtime, poll-цикл, события.
+
+pub mod events;
+pub mod geometry;
+pub mod poll;
+pub mod r#loop;
+pub mod reconnect;
+pub mod run;
+pub mod runtime;
+pub mod setup;
+pub mod sockets;
+pub mod timers;
+
+pub use run::run;
+```
+
+=== FILE: src/app/poll.rs ===
+```
+//! Вспомогательные функции главного цикла: таймаут для `poll`.
+
+use std::time::Instant;
+
+use nix::poll::PollTimeout;
+
+/// Дедлайн `Instant` → `PollTimeout` (сколько миллисекунд ещё ждать).
+pub fn timeout_until(deadline: Instant) -> PollTimeout {
+    let now = Instant::now();
+    if deadline <= now {
+        return PollTimeout::from(0u16);
+    }
+    let d = deadline - now;
+    let ms = d.as_millis();
+    if ms > i32::MAX as u128 {
+        PollTimeout::try_from(i32::MAX).unwrap()
+    } else {
+        PollTimeout::try_from(d).unwrap_or(PollTimeout::NONE)
+    }
+}
+
+/// Дедлайн из опционального `Instant`: `None` → `PollTimeout::NONE`,
+/// `Some(t)` → `timeout_until(t)`.
+pub fn timeout_opt(deadline: Option<Instant>) -> PollTimeout {
+    match deadline {
+        Some(t) => timeout_until(t),
+        None => PollTimeout::NONE,
+    }
+}
+```
+
+=== FILE: src/app/reconnect.rs ===
+```
+//! Подключение к nsbridge: стартовое и в рантайме.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::app::runtime::Runtime;
+use crate::bridge::connect::{recreate_bridge_connections, RECONNECT_DELAY};
+use crate::bridge::ipc::UnixStreamClient;
+
+pub fn initial_connect(
+    rt: &mut Runtime,
+    sockets: &mut HashMap<String, UnixStreamClient>,
+) -> Option<Instant> {
+    let connected = recreate_bridge_connections(&mut rt.panel, sockets, &rt.bridge_path);
+    if connected {
+        None
+    } else {
+        Some(Instant::now() + RECONNECT_DELAY)
+    }
+}
+
+pub fn maybe_reconnect(
+    rt: &mut Runtime,
+    sockets: &mut HashMap<String, UnixStreamClient>,
+    reconnect_at: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    if let Some(t) = reconnect_at {
+        if now >= t {
+            let ok = recreate_bridge_connections(&mut rt.panel, sockets, &rt.bridge_path);
+            return if ok { None } else { Some(now + RECONNECT_DELAY) };
+        }
+        return reconnect_at;
+    }
+
+    if sockets.is_empty() {
+        return Some(now + RECONNECT_DELAY);
+    }
+
+    None
+}
+```
+
+=== FILE: src/app/run.rs ===
+```
+//! Точка входа панели.
+
+use crate::app::runtime::Runtime;
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rt = Runtime::setup()?;
+    crate::app::r#loop::run(&mut rt)
+}
+```
+
+=== FILE: src/app/runtime.rs ===
+```
+//! `Runtime` — всё, что живёт через весь poll-цикл.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use nstk::field::Theme;
+use nstk::popup_menu::PopupMenu;
+use nstk::x11::X11Backend;
+use nstk::Field;
+
+use crate::config::Config;
+use crate::panel::{Panel, PanelPosition};
+
+#[derive(Default)]
+pub struct MenuAction {
+    pub toggle_panel_lock: bool,
+    pub toggle_widgets_lock: bool,
+}
+
+/// Открытый попап: либо готовое меню, либо сырой Field (слайдер и т.п.).
+pub enum Popup {
+    Menu(PopupMenu),
+    Field(Field),
+}
+
+pub struct Runtime {
+    pub x11: Rc<X11Backend>,
+    pub panel: Panel,
+    pub popup: Option<Popup>,
+    pub menu_action: Rc<RefCell<MenuAction>>,
+    pub config: Config,
+    pub theme: Theme,
+    pub position: PanelPosition,
+    pub panel_locked: bool,
+    pub widgets_locked: bool,
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub bridge_path: PathBuf,
+}
+```
+
+=== FILE: src/app/setup.rs ===
+```
+//! `Runtime::setup` — по шагам. Только API `nstk`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use nstk::field::{Anchor, Scale, Theme};
+use nstk::font::Font;
+use nstk::x11::window::WindowType;
+use nstk::x11::X11Backend;
+use nstk::{Color, Field};
+
+use crate::app::geometry::panel_rect_for;
+use crate::app::runtime::{MenuAction, Runtime};
+use crate::bridge::connect::socket_path;
+use crate::config::Config;
+use crate::panel::{Panel, PanelPosition};
+use crate::widget;
+
+impl Runtime {
+    pub fn setup() -> Result<Self, Box<dyn std::error::Error>> {
+        let config = setup_config()?;
+        let theme = setup_theme(&config)?;
+        let (x11, screen_w, screen_h) = setup_x11()?;
+        let menu_action = Rc::new(RefCell::new(MenuAction::default()));
+        let mut panel = setup_panel(&config, &theme, Rc::clone(&x11), screen_w, screen_h)?;
+        setup_widgets(
+            &config,
+            &theme,
+            Rc::clone(&x11),
+            &mut panel,
+            Rc::clone(&menu_action),
+        );
+        let bridge_path = socket_path();
+        let position = panel.position;
+
+        let panel_locked = config.panel.panel_locked;
+        let widgets_locked = config.panel.widgets_locked;
+        panel.set_locked_state(panel_locked, widgets_locked);
+
+        Ok(Self {
+            x11,
+            panel,
+            popup: None,
+            menu_action,
+            config,
+            theme,
+            position,
+            panel_locked,
+            widgets_locked,
+            screen_w,
+            screen_h,
+            bridge_path,
+        })
+    }
+}
+
+fn setup_config() -> Result<Config, Box<dyn std::error::Error>> {
+    Ok(Config::load_default()?)
+}
+
+fn setup_theme(config: &Config) -> Result<Theme, Box<dyn std::error::Error>> {
+    let font = Font::load(&config.theme.font_path)?;
+    Ok(Theme {
+        bg: Color(config.theme.bg),
+        fg: Color(config.theme.fg),
+        font,
+        font_size: config.theme.font_size,
+    })
+}
+
+fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32), Box<dyn std::error::Error>> {
+    let x11 = Rc::new(X11Backend::new()?);
+    let (sw, sh) = x11.screen_size();
+    Ok((x11, sw as i32, sh as i32))
+}
+
+fn panel_corner_radii(position: PanelPosition, round: i32) -> (i32, i32, i32, i32) {
+    match position {
+        PanelPosition::Top => (0, 0, round, round),
+        PanelPosition::Bottom => (round, round, 0, 0),
+        PanelPosition::Right => (round, 0, 0, round),
+        PanelPosition::Left => (0, round, round, 0),
+    }
+}
+
+fn setup_panel(
+    config: &Config,
+    _theme: &Theme,
+    x11: Rc<X11Backend>,
+    screen_w: i32,
+    screen_h: i32,
+) -> Result<Panel, Box<dyn std::error::Error>> {
+    let thickness = config.panel.height as i32;
+    let position = config.panel.position;
+    let area = panel_rect_for(position, thickness, screen_w, screen_h);
+    let (tl, tr, br, bl) = panel_corner_radii(position, 6);
+
+    let mut root = Field::window_with_type(
+        Rc::clone(&x11),
+        WindowType::Dock,
+        false,
+        area.x,
+        area.y,
+        area.w as u16,
+        area.h as u16,
+    )?;
+    root.set_title("nspanel")?;
+    root.set_bg(Some(Color(config.theme.bg)));
+    root.set_border_radius_each(tl, tr, br, bl);
+
+    let edge = match position {
+        PanelPosition::Top => 2u32,
+        PanelPosition::Bottom => 3,
+        PanelPosition::Left => 0,
+        PanelPosition::Right => 1,
+    };
+    let length = if matches!(position, PanelPosition::Top | PanelPosition::Bottom) {
+        screen_w as u32
+    } else {
+        screen_h as u32
+    };
+    root.set_strut(edge, thickness as u32, length)?;
+
+    if config.panel.panel_locked {
+        root.lock_drag();
+    } else {
+        root.unlock_drag();
+    }
+
+    root.show()?;
+
+    let mut panel_field = Field::new(0, 0, area.w, area.h);
+    panel_field.set_bg(Some(Color(config.theme.bg)));
+    panel_field.set_border_radius_each(tl, tr, br, bl);
+    panel_field.set_anchor(Anchor::TOP_LEFT);
+    panel_field.set_scale(Scale::BOTH);
+    panel_field.invalidate(nstk::field::Invalidate::Recursive);
+    let panel_idx = root.add_child(panel_field);
+
+    let mut panel = Panel::new(root, panel_idx, position);
+    panel.show_borders = config.panel.show_borders;
+    panel.widgets_locked = config.panel.widgets_locked;
+
+    Ok(panel)
+}
+
+fn setup_widgets(
+    config: &Config,
+    theme: &Theme,
+    x11: Rc<X11Backend>,
+    panel: &mut Panel,
+    menu_action: Rc<RefCell<MenuAction>>,
+) {
+    for entry in &config.widgets.entries {
+        let mut w = match widget::create(
+            entry,
+            theme,
+            Rc::clone(&x11),
+            panel.position,
+            Rc::clone(&menu_action),
+        ) {
+            Some(w) => w,
+            None => continue,
+        };
+
+        let mut field = Field::new(0, 0, 1, 1);
+        w.render(&mut field, theme);
+
+        field.set_draggable(true);
+        field.set_drag_button(1);
+        if config.panel.widgets_locked {
+            field.lock_drag();
+        } else {
+            field.unlock_drag();
+        }
+
+        let id = w.id().to_string();
+        let idx = panel.add_widget(w, field);
+        eprintln!("[setup] added widget '{}' (idx = {})", id, idx);
+    }
+
+    eprintln!(
+        "[setup] apply_prefs: {} entries",
+        config.widgets.prefs.len()
+    );
+    for (id, p) in config.widgets.prefs.iter() {
+        eprintln!(
+            "[setup]   pref widget='{}' side={:?} priority={}",
+            id, p.side, p.priority
+        );
+    }
+
+    panel.apply_prefs(&config.widgets.prefs);
+    panel.refresh_sizes();
+
+    eprintln!("[setup] layout after apply_prefs:");
+    for (i, (id, r, main_pos)) in panel.layout_items().iter().enumerate() {
+        eprintln!(
+            "[setup]   [{}] '{}' rect=({},{},{},{}) main_pos={}",
+            i, id, r.x, r.y, r.w, r.h, main_pos
+        );
+    }
+    eprintln!("[setup] positions = {:?}", panel.positions);
+}
+
+```
+
+=== FILE: src/app/sockets.rs ===
+```
+//! Сокеты виджетов.
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+
+use crate::app::runtime::Runtime;
+use crate::bridge::ipc::UnixStreamClient;
+
+pub fn handle_sockets(
+    rt: &mut Runtime,
+    sockets: &mut HashMap<String, UnixStreamClient>,
+) -> bool {
+    let ids: Vec<String> = sockets.keys().cloned().collect();
+    let mut dead: Vec<String> = Vec::new();
+    let mut any = false;
+
+    for id in &ids {
+        // `WouldBlock` — не EOF: данных пока нет, клиент жив.
+        // EOF — только `Ok(0)` или реальная ошибка (не WouldBlock).
+        let eof = if let Some(s) = sockets.get_mut(id) {
+            match s.peek() {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+                Err(_) => true,
+            }
+        } else {
+            true
+        };
+
+        if eof {
+            eprintln!("[sockets] eof '{}'", id);
+            dead.push(id.clone());
+            continue;
+        }
+
+        eprintln!("[sockets] ready '{}'", id);
+        rt.panel.notify_socket_ready(id, &rt.theme);
+        any = true;
+    }
+
+    for id in dead {
+        sockets.remove(&id);
+    }
+
+    if any {
+        rt.panel.refresh_sizes();
+    }
+
+    rt.panel.is_dirty()
+}
+```
+
+=== FILE: src/app/timers.rs ===
+```
+//! Таймеры виджетов.
+
+use std::time::Instant;
+
+use crate::app::runtime::Runtime;
+
+pub fn handle_timers(rt: &mut Runtime, now: Instant) -> bool {
+    rt.panel.tick_timers(now, &rt.theme)
+}
+```
+
+=== FILE: src/app/tmp_b32rp ===
+```
+//! Poll-цикл панели.
+
+use std::collections::HashMap;
+use std::os::fd::BorrowedFd;
+use std::time::Instant;
+
+use nix::poll::{poll, PollFd, PollFlags};
+
+use nstk::field::Invalidate;
+use nstk::geometry::Rect;
+
+use crate::app::geometry::{nearest_edge, panel_rect_for, position_str};
+use crate::app::poll::timeout_opt;
+use crate::app::reconnect::{initial_connect, maybe_reconnect};
+use crate::app::runtime::{Popup, Runtime};
+use crate::app::sockets::handle_sockets;
+use crate::bridge::ipc::UnixStreamClient;
+use crate::panel::PanelPosition;
+use crate::widget::{EventResult, WidgetEvent};
+
+pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sockets: HashMap<String, UnixStreamClient> = HashMap::new();
+    let mut reconnect_at = initial_connect(rt, &mut sockets);
+
+    rt.panel.render(&rt.theme);
+    rt.panel.set_locked_state(rt.panel_locked, rt.widgets_locked);
+
+    let mut dragging_panel = false;
+
+    loop {
+        let x11_fd = rt.x11.as_raw_fd();
+        let mut fds: Vec<PollFd> = Vec::with_capacity(1 + sockets.len());
+        fds.push(PollFd::new(
+            unsafe { BorrowedFd::borrow_raw(x11_fd) },
+            PollFlags::POLLIN,
+        ));
+        let socket_ids: Vec<String> = sockets.keys().cloned().collect();
+        for id in &socket_ids {
+            if let Some(s) = sockets.get(id) {
+                fds.push(PollFd::new(
+                    unsafe { BorrowedFd::borrow_raw(s.as_raw_fd()) },
+                    PollFlags::POLLIN,
+                ));
+            }
+        }
+
+        let mut deadline: Option<Instant> = rt.panel.next_tick();
+        if let Some(t) = reconnect_at {
+            deadline = Some(match deadline {
+                Some(d) => d.min(t),
+                None => t,
+            });
+        }
+        let poll_timeout = timeout_opt(deadline);
+
+        match poll(&mut fds, poll_timeout) {
+            Ok(0) => {}
+            Ok(_) => {
+                if fds[0]
+                    .revents()
+                    .map(|r| r.contains(PollFlags::POLLIN))
+                    .unwrap_or(false)
+                {
+                    handle_x11_events(rt, &mut dragging_panel)?;
+                }
+
+                let socket_ready = fds[1..].iter().any(|fd| {
+                    fd.revents()
+                        .map(|r| r.contains(PollFlags::POLLIN))
+                        .unwrap_or(false)
+                });
+                if socket_ready {
+                    if handle_sockets(rt, &mut sockets) {
+                        rt.panel.render(&rt.theme);
+                    }
+                }
+            }
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(format!("poll failed: {e}").into()),
+        }
+
+        reconnect_at =
+            maybe_reconnect(rt, &mut sockets, reconnect_at, Instant::now());
+
+        let now = Instant::now();
+        if rt.panel.tick_timers(now, &rt.theme) {
+            rt.panel.render(&rt.theme);
+        }
+
+        if let Some(Popup::Field(p)) = rt.popup.as_mut() {
+            if p.is_dirty() {
+                p.render(&rt.theme);
+                p.clear_dirty();
+            }
+        }
+    }
+}
+
+fn apply_panel_edge(rt: &mut Runtime, edge: PanelPosition) {
+    if rt.panel.position == edge {
+        return;
+    }
+
+    let thickness = rt.config.panel.height as i32;
+    let rect = panel_rect_for(edge, thickness, rt.screen_w, rt.screen_h);
+    let (tl, tr, br, bl) = match edge {
+        PanelPosition::Top => (0, 0, 6, 6),
+        PanelPosition::Bottom => (6, 6, 0, 0),
+        PanelPosition::Right => (6, 0, 0, 6),
+        PanelPosition::Left => (0, 6, 6, 0),
+    };
+
+    rt.panel.root.set_position(rect.x, rect.y);
+    rt.panel.root.set_size(rect.w, rect.h);
+    rt.panel.root.set_border_radius_each(tl, tr, br, bl);
+    rt.panel.panel_field_mut().set_border_radius_each(tl, tr, br, bl);
+
+    rt.panel.root.layout(Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h));
+
+    rt.panel.position = edge;
+    rt.position = edge;
+    let vertical = rt.panel.is_vertical();
+    let panel_len = rt.panel.panel_len();
+    let panel_thick = rt.panel.panel_thickness();
+
+    {
+        let panel_idx = rt.panel.panel_idx;
+        let children = &mut rt.panel.root.children[panel_idx].children;
+        for (i, w) in rt.panel.widgets.iter_mut().enumerate() {
+            if let Some(field) = children.get_mut(i) {
+                *field = nstk::Field::new(0, 0, 1, 1);
+                field.set_draggable(true);
+                field.set_drag_button(1);
+                if rt.widgets_locked {
+                    field.lock_drag();
+                } else {
+                    field.unlock_drag();
+                }
+                w.set_panel_position(edge, field, &rt.theme);
+                w.refresh_size(field, panel_len, panel_thick, vertical);
+                w.render(field, &rt.theme);
+            }
+        }
+    }
+
+    rt.panel.reflow();
+    rt.panel.root.layout(Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h));
+    rt.panel.root.invalidate(Invalidate::Recursive);
+}
+
+fn set_panel_strut(rt: &mut Runtime, edge: PanelPosition) {
+    let thickness = rt.config.panel.height as u32;
+    let (strut_edge, length) = match edge {
+        PanelPosition::Top => (2u32, rt.screen_w as u32),
+        PanelPosition::Bottom => (3, rt.screen_w as u32),
+        PanelPosition::Left => (0, rt.screen_h as u32),
+        PanelPosition::Right => (1, rt.screen_h as u32),
+    };
+    let _ = rt.panel.root.set_strut(strut_edge, thickness, length);
+}
+
+fn handle_x11_events(
+    rt: &mut Runtime,
+    dragging_panel: &mut bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::protocol::Event;
+
+    while let Some(ev) = rt.x11.poll_event()? {
+        // 1. Попап — первым.
+        if rt.popup.is_some() {
+            if let Event::ButtonPress(e) = &ev {
+                let rx = e.root_x as i32;
+                let ry = e.root_y as i32;
+                let inside = match rt.popup.as_ref() {
+                    Some(Popup::Menu(m)) => m.contains(rx, ry),
+                    Some(Popup::Field(p)) => {
+                        let (px, py) = (p.x, p.y);
+                        rx >= px && rx < px + p.w && ry >= py && ry < ry + p.h
+                    }
+                    None => false,
+                };
+                if !inside {
+                    rt.popup = None;
+                    apply_menu_action(rt);
+                    continue;
+                }
+            }
+
+            let mut handled = false;
+            let mut closed = false;
+
+            match rt.popup.as_mut() {
+                Some(Popup::Menu(menu)) => {
+                    if menu.handle_event(&ev, &rt.theme) {
+                        handled = true;
+                        closed = !menu.is_open();
+                    }
+                }
+                Some(Popup::Field(p)) => {
+                    let pid = p.window_id();
+                    let is_popup_event = match &ev {
+                        Event::ButtonPress(e) => Some(e.event) == pid,
+                        Event::MotionNotify(e) => Some(e.event) == pid,
+                        Event::ButtonRelease(e) => Some(e.event) == pid,
+                        Event::Expose(e) => Some(e.window) == pid,
+                        _ => false,
+                    };
+                    if is_popup_event {
+                        match &ev {
+                            Event::ButtonPress(e) => {
+                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                let (lx, ly) = (ax - p.x, ay - p.y);
+                                let is_drag = p.handle_press(lx, ly, e.detail);
+                                if !is_drag {
+                                    p.handle_click(lx, ly, e.detail);
+                                }
+                            }
+                            Event::MotionNotify(e) => {
+                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                let (lx, ly) = (ax - p.x, ay - p.y);
+                                p.handle_motion(0, 0, ax, ay);
+                                p.handle_hover(lx, ly);
+                            }
+                            Event::ButtonRelease(e) => {
+                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                p.handle_release(e.detail, ax, ay, Some(&rt.theme));
+                            }
+                            Event::Expose(e) => {
+                                if Some(e.window) == pid {
+                                    p.invalidate(Invalidate::Recursive);
+                                }
+                            }
+                            _ => {}
+                        }
+                        handled = true;
+                    }
+                }
+                None => {}
+            }
+
+            if handled {
+                if closed {
+                    rt.popup = None;
+                    apply_menu_action(rt);
+                }
+                continue;
+            }
+        }
+
+        // 2. Drag виджета.
+        let mut widget_drag_handled = false;
+
+        match &ev {
+            Event::ButtonPress(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                if Some(e.event) == rt.panel.root.window_id() {
+                    if rt.panel.handle_press(x, y, e.detail) {
+                        if let Some(id) = rt.panel.root.window_id() {
+                            let _ = rt.x11.grab_pointer(id);
+                        }
+                        rt.panel.root.invalidate(Invalidate::Recursive);
+                        widget_drag_handled = true;
+                    }
+                }
+            }
+            Event::MotionNotify(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                if rt.panel.widget_drag.is_some() {
+                    if rt.panel.handle_motion(x, y) {
+                        rt.panel.root.invalidate(Invalidate::Recursive);
+                    }
+                    widget_drag_handled = true;
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if rt.panel.widget_drag.is_some() {
+                    let x = e.root_x as i32;
+                    let y = e.root_y as i32;
+
+                    if let Some(prefs) = rt.panel.handle_release(x, y) {
+                        rt.panel.reflow();
+                        if let Err(err) = rt.config.widgets.save_all(&prefs) {
+                            eprintln!("[drag-release] save_all FAILED: {err}");
+                        }
+                    }
+
+                    let _ = rt.x11.ungrab_pointer();
+                    rt.panel.root.invalidate(Invalidate::Recursive);
+                    widget_drag_handled = true;
+                }
+            }
+            _ => {}
+        }
+
+        if widget_drag_handled {
+            if rt.panel.is_dirty() {
+                let rect = Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
+                rt.panel.root.layout(rect);
+                rt.panel.render(&rt.theme);
+                rt.panel.root.clear_dirty();
+            }
+            continue;
+        }
+
+        // 3. Перетаскивание самой Dock-панели к краям экрана.
+        match &ev {
+            Event::ButtonPress(e) => {
+                if Some(e.event) == rt.panel.root.window_id()
+                    && e.detail == 1
+                    && !rt.panel_locked
+                {
+                    let lx = e.root_x as i32 - rt.panel.area().x;
+                    let ly = e.root_y as i32 - rt.panel.area().y;
+                    if rt.panel.widget_index_at(lx, ly).is_none() {
+                        *dragging_panel = true;
+                        let _ = rt.panel.root.clear_strut();
+                        if let Some(id) = rt.panel.root.window_id() {
+                            let _ = rt.x11.grab_pointer(id);
+                        }
+                        continue;
+                    }
+                }
+            }
+            Event::MotionNotify(e) => {
+                if *dragging_panel {
+                    let rx = e.root_x as i32;
+                    let ry = e.root_y as i32;
+                    let cursor_rect = Rect::new(rx, ry, 1, 1);
+                    let edge = nearest_edge(cursor_rect, rt.screen_w, rt.screen_h);
+                    apply_panel_edge(rt, edge);
+                    rt.panel.render(&rt.theme);
+                    rt.panel.root.clear_dirty();
+                    continue;
+                }
+            }
+            Event::ButtonRelease(e) => {
+                if *dragging_panel && e.detail == 1 {
+                    *dragging_panel = false;
+                    let _ = rt.x11.ungrab_pointer();
+                    let rx = e.root_x as i32;
+                    let ry = e.root_y as i32;
+                    let cursor_rect = Rect::new(rx, ry, 1, 1);
+                    let edge = nearest_edge(cursor_rect, rt.screen_w, rt.screen_h);
+                    apply_panel_edge(rt, edge);
+                    set_panel_strut(rt, edge);
+                    let pos_str = position_str(edge);
+                    if let Err(err) = rt.config.save_panel_position(pos_str) {
+                        eprintln!("[config] save_panel_position error: {err}");
+                    }
+                    rt.panel.render(&rt.theme);
+                    rt.panel.root.clear_dirty();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        // 4. Обычные события — виджетам через Panel::dispatch.
+        let widget_result = match &ev {
+            Event::ButtonPress(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                Some(rt.panel.dispatch(
+                    WidgetEvent::Click { x, y, root_x: x, root_y: y, button: e.detail },
+                    &rt.theme,
+                ))
+            }
+            Event::ButtonRelease(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                Some(rt.panel.dispatch(
+                    WidgetEvent::Release { x, y, root_x: x, root_y: y, button: e.detail },
+                    &rt.theme,
+                ))
+            }
+            Event::MotionNotify(e) => {
+                let x = e.root_x as i32;
+                let y = e.root_y as i32;
+                Some(rt.panel.dispatch(
+                    WidgetEvent::Hover { x, y, root_x: x, root_y: y },
+                    &rt.theme,
+                ))
+            }
+            Event::LeaveNotify(_) => Some(rt.panel.dispatch(WidgetEvent::HoverLeave, &rt.theme)),
+            _ => None,
+        };
+
+        if let Some(result) = widget_result {
+            match result {
+                EventResult::OpenMenu(menu) => {
+                    rt.popup = Some(Popup::Menu(menu));
+                }
+                EventResult::OpenPopup(field) => {
+                    rt.popup = Some(Popup::Field(field));
+                }
+                EventResult::ClosePopup => {
+                    rt.popup = None;
+                }
+                EventResult::Quit => std::process::exit(0),
+                r if r.needs_render() => {
+                    rt.panel.render(&rt.theme);
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Expose / Configure для root.
+        if let Event::Expose(e) = &ev {
+            if Some(e.window) == rt.panel.root.window_id() {
+                rt.panel.root.invalidate(Invalidate::Recursive);
+            }
+        }
+        if let Event::ConfigureNotify(e) = &ev {
+            if Some(e.window) == rt.panel.root.window_id() && !*dragging_panel {
+                rt.panel.root.sync_geometry(
+                    e.x as i32, e.y as i32, e.width as i32, e.height as i32,
+                );
+                rt.panel.refresh_sizes();
+            }
+        }
+
+        if rt.panel.is_dirty() {
+            let rect = Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
+            rt.panel.root.layout(rect);
+            rt.panel.render(&rt.theme);
+            rt.panel.root.clear_dirty();
+        }
+    }
+    Ok(())
+}
+
+fn apply_menu_action(rt: &mut Runtime) {
+    let mut a = rt.menu_action.borrow_mut();
+    if a.toggle_panel_lock {
+        rt.panel_locked = !rt.panel_locked;
+        if rt.panel_locked {
+            rt.panel.root.lock_drag();
+        } else {
+            rt.panel.root.unlock_drag();
+        }
+        rt.panel
+            .set_locked_state(rt.panel_locked, rt.widgets_locked);
+        let _ = rt
+            .config
+            .save_locked_state(rt.panel_locked, rt.widgets_locked);
+        a.toggle_panel_lock = false;
+    }
+    if a.toggle_widgets_lock {
+        rt.widgets_locked = !rt.widgets_locked;
+        rt.panel.widgets_locked = rt.widgets_locked;
+        rt.panel
+            .set_locked_state(rt.panel_locked, rt.widgets_locked);
+        let _ = rt
+            .config
+            .save_locked_state(rt.panel_locked, rt.widgets_locked);
+        a.toggle_widgets_lock = false;
+    }
+}
+ц
+```
+
+=== FILE: src/bridge/connect.rs ===
+```
+//! Соединения панели с nsbridge.
+//!
+//! Найти сокет, подключить к нему каждый виджет панели, разослать
+//! стартовый `{"type":"request"}`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::bridge::ipc::{build_frame, UnixStreamClient};
+use crate::panel::Panel;
+
+/// Задержка перед повторной попыткой подключиться к nsbridge.
+pub const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
+/// Путь к сокету nsbridge для текущего пользователя.
+pub fn socket_path() -> PathBuf {
+    let uid = nix::unistd::getuid();
+    PathBuf::from(format!("/run/user/{}/nsbridge.sock", uid))
+}
+
+/// Пересоздать все соединения с nsbridge и разослать стартовый запрос.
+///
+/// Возвращает `true`, если удалось подключить хотя бы один виджет.
+pub fn recreate_bridge_connections(
+    panel: &mut Panel,
+    sockets: &mut HashMap<String, UnixStreamClient>,
+    bridge_path: &Path,
+) -> bool {
+    eprintln!("[nspanel] recreating bridge connections...");
+    sockets.clear();
+
+    let mut any_connected = false;
+    let ids = panel.widget_ids();
+    for id in &ids {
+        let mut client = match UnixStreamClient::connect(bridge_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+
+        let clone = match client.try_clone() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[nspanel] widget '{}' try_clone failed: {e}", id);
+                continue;
+            }
+        };
+
+        panel.set_socket_for(id, clone);
+
+        let frame = match build_frame(br#"{"type":"request"}"#) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[nspanel] widget '{}' build_frame failed: {e}", id);
+                continue;
+            }
+        };
+        if let Err(e) = client.write_all(&frame) {
+            eprintln!("[nspanel] widget '{}' send request failed: {e}", id);
+            continue;
+        }
+
+        sockets.insert(id.clone(), client);
+        any_connected = true;
+    }
+
+    if any_connected {
+        eprintln!(
+            "[nspanel] bridge recreated: {}/{} connected",
+            sockets.len(),
+            ids.len()
+        );
+    } else {
+        eprintln!("[nspanel] bridge recreate failed: no connections (nsbridge down?)");
+    }
+
+    any_connected
+}
+
+/// Стартовое подключение. Возвращает `reconnect_at` (или `None`, если
+/// подключились).
+pub fn initial_connect(
+    panel: &mut Panel,
+    sockets: &mut HashMap<String, UnixStreamClient>,
+    bridge_path: &Path,
+) -> Option<Instant> {
+    let connected = recreate_bridge_connections(panel, sockets, bridge_path);
+    if connected {
+        None
+    } else {
+        Some(Instant::now() + RECONNECT_DELAY)
+    }
+}
+```
+
+=== FILE: src/bridge/ipc/frame.rs ===
+```
+//! Фреймовый протокол: 4 байта длины (u32 big-endian) + payload.
+
+use std::io;
+
+/// Максимальный размер payload. Защита от злонамеренного peer'а.
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// Разобрать накопленный буфер на готовые payload'ы.
+///
+/// Возвращает только полностью собранные фреймы; неполный хвост
+/// остаётся в `buf`. Из `buf` удаляются только разобранные байты.
+pub fn parse_frames(buf: &mut Vec<u8>) -> io::Result<Vec<Vec<u8>>> {
+    let mut frames = Vec::new();
+    let mut offset = 0;
+
+    while buf.len() - offset >= 4 {
+        let len = u32::from_be_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+
+        if len > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("frame too large: {len} > {MAX_FRAME}"),
+            ));
+        }
+
+        if buf.len() - offset - 4 < len {
+            break;
+        }
+
+        let payload = buf[offset + 4..offset + 4 + len].to_vec();
+        frames.push(payload);
+        offset += 4 + len;
+    }
+
+    if offset > 0 {
+        buf.drain(..offset);
+    }
+
+    Ok(frames)
+}
+
+/// Собрать фрейм: 4 байта длины + payload.
+pub fn build_frame(payload: &[u8]) -> io::Result<Vec<u8>> {
+    if payload.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("payload too large: {} > {MAX_FRAME}", payload.len()),
+        ));
+    }
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+```
+
+=== FILE: src/bridge/ipc/mod.rs ===
+```
+//! Транспорт и фреймовый протокол к nsbridge.
+
+pub mod frame;
+pub mod socket;
+
+pub use frame::{build_frame, parse_frames, MAX_FRAME};
+pub use socket::UnixStreamClient;
+```
+
+=== FILE: src/bridge/ipc/socket.rs ===
+```
+//! Транспорт: неблокирующий Unix-сокет-клиент.
+
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use nix::sys::socket::{recv, MsgFlags};
+
+/// Неблокирующий Unix-сокет-клиент.
+pub struct UnixStreamClient {
+    stream: UnixStream,
+}
+
+impl UnixStreamClient {
+    pub fn connect<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let stream = UnixStream::connect(path)?;
+        stream.set_nonblocking(true)?;
+        Ok(Self { stream })
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        let stream = self.stream.try_clone()?;
+        Ok(Self { stream })
+    }
+
+    /// `Ok(0)` — EOF, `Ok(n>0)` — есть данные, `WouldBlock` — нет данных.
+    pub fn peek(&mut self) -> io::Result<usize> {
+        let mut buf = [0u8; 1];
+        match recv(self.stream.as_raw_fd(), &mut buf, MsgFlags::MSG_PEEK) {
+            Ok(n) => Ok(n),
+            Err(nix::errno::Errno::EAGAIN) => {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(e) => Err(io::Error::from_raw_os_error(e as i32)),
+        }
+    }
+
+    pub fn read_into(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+
+    pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.stream.write_all(data)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+}
+
+impl AsRawFd for UnixStreamClient {
+    fn as_raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+}
+```
+
+=== FILE: src/bridge/mod.rs ===
+```
+//! Связь с nsbridge: Unix-сокет, фреймовый протокол, переподключение.
+
+pub mod connect;
+pub mod ipc;
+
+pub use connect::socket_path;
+pub use ipc::{build_frame, parse_frames, UnixStreamClient};
+```
+
+=== FILE: src/config/default.lua ===
+```
+-- nspanel: дефолтный конфиг.
+-- Этот файл встроен в бинарник и копируется в ~/.config/nspanel/config.lua
+-- при первом запуске (если пользовательского конфига ещё нет).
+-- Правь ~/.config/nspanel/config.lua, а не этот файл.
+
+return {
+    panel = {
+        height = 32,
+        position = "top",  -- "top" | "bottom" | "left" | "right"
+        show_borders = true,  -- рисовать 1px рамку вокруг виджетов (для отладки layout)
+        panel_locked = true,      -- панель заблокирована (drag запрещён)
+        widgets_locked = true,    -- виджеты заблокированы (drag запрещён)
+    },
+
+    theme = {
+        bg = 0xFF202020,
+        fg = 0xFFFFFFFF,
+        font = "/usr/share/fonts/corefonts/verdana.ttf",
+        font_size = 14,
+    },
+
+    modules = {},
+
+    bindings = {
+        right_click_panel = "menu",
+    },
+
+    menu_items = {
+        {
+            id = "settings",
+            label = "Настройки",
+            action = { type = "log", msg = "settings clicked" },
+        },
+        {
+            id = "quit",
+            label = "Выход",
+            action = { type = "quit" },
+        },
+    },
+}
+```
+
+=== FILE: src/config/mod.rs ===
+```
+pub mod parse;
+pub mod save;
+pub mod widgets;
+
+use std::path::{Path, PathBuf};
+
+use mlua::{Lua, Table};
+
+use crate::config::widgets::WidgetsConfig;
+use crate::panel::PanelPosition;
+
+const DEFAULT_CONFIG: &str = include_str!("default.lua");
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub panel: PanelConfig,
+    pub theme: ThemeConfig,
+    #[allow(dead_code)]
+    pub modules: Vec<String>,
+    pub bindings: BindingsConfig,
+    pub menu_items: Vec<MenuItemConfig>,
+    pub widgets: WidgetsConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct PanelConfig {
+    pub height: u16,
+    pub position: PanelPosition,
+    pub show_borders: bool,
+    pub panel_locked: bool,
+    pub widgets_locked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThemeConfig {
+    pub bg: u32,
+    pub fg: u32,
+    pub font_path: String,
+    pub font_size: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BindingsConfig {
+    pub right_click_panel: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MenuItemConfig {
+    pub id: String,
+    pub label: String,
+    pub action: MenuItemAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum MenuItemAction {
+    Run(String),
+    Log(String),
+    Quit,
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(std::io::Error),
+    Lua(mlua::Error),
+    Invalid(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::Io(e) => write!(f, "io error: {e}"),
+            ConfigError::Lua(e) => write!(f, "lua error: {e}"),
+            ConfigError::Invalid(s) => write!(f, "invalid config: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<std::io::Error> for ConfigError {
+    fn from(e: std::io::Error) -> Self {
+        ConfigError::Io(e)
+    }
+}
+
+impl From<mlua::Error> for ConfigError {
+    fn from(e: mlua::Error) -> Self {
+        ConfigError::Lua(e)
+    }
+}
+
+impl Config {
+    pub fn load_default() -> Result<Self, ConfigError> {
+        if let Ok(p) = std::env::var("NSPANEL_CONFIG") {
+            let path = PathBuf::from(p);
+            if path.exists() {
+                return Self::load(&path);
+            }
+            return Err(ConfigError::Invalid(format!(
+                "NSPANEL_CONFIG points to non-existent file: {}",
+                path.display()
+            )));
+        }
+
+        let user_path = Self::user_config_path()?;
+        if !user_path.exists() {
+            Self::create_user_config(&user_path)?;
+        }
+        Self::load(&user_path)
+    }
+
+    pub fn user_config_path() -> Result<PathBuf, ConfigError> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Ok(Path::new(&xdg).join("nspanel/config.lua"));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(Path::new(&home).join(".config/nspanel/config.lua"));
+        }
+        Err(ConfigError::Invalid(
+            "cannot determine config path: neither XDG_CONFIG_HOME nor HOME is set".into(),
+        ))
+    }
+
+    fn create_user_config(path: &Path) -> Result<(), ConfigError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, DEFAULT_CONFIG)?;
+        eprintln!("[config] created default config at {}", path.display());
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let lua = Lua::new();
+        let chunk = lua.load(path).into_function()?;
+        let table: Table = chunk.call(())?;
+        let mut cfg = parse::from_lua_table(&table)?;
+
+        let dir = path
+            .parent()
+            .map(|p| p.join("widgets"))
+            .unwrap_or_else(|| PathBuf::from("widgets"));
+
+        cfg.widgets = WidgetsConfig::load(dir)?;
+
+        Ok(cfg)
+    }
+
+    pub fn save_panel_position(&self, position: &str) -> Result<(), ConfigError> {
+        save::save_panel_position(position)
+    }
+
+    pub fn save_locked_state(
+        &self,
+        panel_locked: bool,
+        widgets_locked: bool,
+    ) -> Result<(), ConfigError> {
+        save::save_locked_state(panel_locked, widgets_locked)
+    }
+}
+```
+
+=== FILE: src/config/parse.rs ===
+```
+//! Парсинг Lua-таблицы конфига в `Config` (без `widgets`).
+
+use mlua::Table;
+
+use crate::config::{
+    BindingsConfig, Config, ConfigError, MenuItemAction, MenuItemConfig, PanelConfig,
+    ThemeConfig,
+};
+use crate::config::widgets::WidgetsConfig;
+use crate::panel::PanelPosition;
+
+pub fn from_lua_table(root: &Table) -> Result<Config, ConfigError> {
+    let panel_t: Table = root
+        .get("panel")
+        .map_err(|_| ConfigError::Invalid("missing 'panel' table".into()))?;
+    let height: u16 = panel_t
+        .get("height")
+        .map_err(|_| ConfigError::Invalid("missing 'panel.height'".into()))?;
+    let position_s: String = panel_t
+        .get("position")
+        .map_err(|_| ConfigError::Invalid("missing 'panel.position'".into()))?;
+    let position = match position_s.as_str() {
+        "top" => PanelPosition::Top,
+        "bottom" => PanelPosition::Bottom,
+        "left" => PanelPosition::Left,
+        "right" => PanelPosition::Right,
+        other => {
+            return Err(ConfigError::Invalid(format!(
+                "panel.position must be 'top'|'bottom'|'left'|'right', got '{other}'"
+            )))
+        }
+    };
+    let show_borders: bool = panel_t.get("show_borders").unwrap_or(true);
+    let panel_locked: bool = panel_t.get("panel_locked").unwrap_or(true);
+    let widgets_locked: bool = panel_t.get("widgets_locked").unwrap_or(true);
+
+    let theme_t: Table = root
+        .get("theme")
+        .map_err(|_| ConfigError::Invalid("missing 'theme' table".into()))?;
+    let bg: u32 = theme_t
+        .get("bg")
+        .map_err(|_| ConfigError::Invalid("missing 'theme.bg'".into()))?;
+    let fg: u32 = theme_t
+        .get("fg")
+        .map_err(|_| ConfigError::Invalid("missing 'theme.fg'".into()))?;
+    let font_path: String = theme_t
+        .get("font")
+        .map_err(|_| ConfigError::Invalid("missing 'theme.font'".into()))?;
+    let font_size: f32 = theme_t
+        .get("font_size")
+        .map_err(|_| ConfigError::Invalid("missing 'theme.font_size'".into()))?;
+
+    let mut modules = Vec::new();
+    if let Ok(mods_t) = root.get::<Table>("modules") {
+        for pair in mods_t.sequence_values::<String>() {
+            modules.push(pair?);
+        }
+    }
+
+    let bindings_t: Table = root
+        .get("bindings")
+        .map_err(|_| ConfigError::Invalid("missing 'bindings' table".into()))?;
+    let right_click_panel: String = bindings_t
+        .get("right_click_panel")
+        .map_err(|_| ConfigError::Invalid("missing 'bindings.right_click_panel'".into()))?;
+
+    let menu_items = parse_menu_items(root)?;
+
+    Ok(Config {
+        panel: PanelConfig {
+            height,
+            position,
+            show_borders,
+            panel_locked,
+            widgets_locked,
+        },
+        theme: ThemeConfig {
+            bg,
+            fg,
+            font_path,
+            font_size,
+        },
+        modules,
+        bindings: BindingsConfig { right_click_panel },
+        menu_items,
+        widgets: WidgetsConfig::default(),
+    })
+}
+
+fn parse_menu_items(root: &Table) -> Result<Vec<MenuItemConfig>, ConfigError> {
+    let mut menu_items = Vec::new();
+    let items_t: Table = root
+        .get("menu_items")
+        .map_err(|_| ConfigError::Invalid("missing 'menu_items' table".into()))?;
+    for pair in items_t.sequence_values::<Table>() {
+        let item = pair?;
+        let id: String = item
+            .get("id")
+            .map_err(|_| ConfigError::Invalid("menu_items[].id missing".into()))?;
+        let label: String = item
+            .get("label")
+            .map_err(|_| ConfigError::Invalid("menu_items[].label missing".into()))?;
+        let action_t: Table = item
+            .get("action")
+            .map_err(|_| ConfigError::Invalid("menu_items[].action missing".into()))?;
+        let kind: String = action_t
+            .get("type")
+            .map_err(|_| ConfigError::Invalid("menu_items[].action.type missing".into()))?;
+        let action = match kind.as_str() {
+            "run" => {
+                let cmd: String = action_t.get("cmd").map_err(|_| {
+                    ConfigError::Invalid("menu_items[].action.cmd missing for type 'run'".into())
+                })?;
+                MenuItemAction::Run(cmd)
+            }
+            "log" => {
+                let msg: String = action_t.get("msg").map_err(|_| {
+                    ConfigError::Invalid("menu_items[].action.msg missing for type 'log'".into())
+                })?;
+                MenuItemAction::Log(msg)
+            }
+            "quit" => MenuItemAction::Quit,
+            other => {
+                return Err(ConfigError::Invalid(format!(
+                    "menu_items[].action.type must be 'run'|'log'|'quit', got '{other}'"
+                )))
+            }
+        };
+        menu_items.push(MenuItemConfig { id, label, action });
+    }
+    Ok(menu_items)
+}
+```
+
+=== FILE: src/config/save.rs ===
+```
+//! Запись позиции панели и флагов блокировки обратно в `config.lua`
+//! (merge, без затирания остальных полей).
+
+use crate::config::{Config, ConfigError};
+
+pub fn save_panel_position(position: &str) -> Result<(), ConfigError> {
+    let path = Config::user_config_path()?;
+    let src = std::fs::read_to_string(&path)?;
+    let out = replace_panel_position(&src, position);
+    std::fs::write(&path, out)?;
+    Ok(())
+}
+
+pub fn save_locked_state(panel_locked: bool, widgets_locked: bool) -> Result<(), ConfigError> {
+    let path = Config::user_config_path()?;
+    let src = std::fs::read_to_string(&path)?;
+    let mut out = replace_bool(&src, "panel_locked", panel_locked);
+    out = replace_bool(&out, "widgets_locked", widgets_locked);
+    std::fs::write(&path, out)?;
+    Ok(())
+}
+
+fn replace_panel_position(src: &str, new_position: &str) -> String {
+    let needle = "position =";
+    if let Some(pos) = src.find(needle) {
+        let rest = &src[pos + needle.len()..];
+        if let Some(q1) = rest.find('"') {
+            if let Some(q2_rel) = rest[q1 + 1..].find('"') {
+                let q2 = q1 + 1 + q2_rel;
+                let value_start = pos + needle.len() + q1;
+                let value_end = pos + needle.len() + q2 + 1;
+                let mut result = String::new();
+                result.push_str(&src[..value_start]);
+                result.push('"');
+                result.push_str(new_position);
+                result.push('"');
+                result.push_str(&src[value_end..]);
+                return result;
+            }
+        }
+    }
+    src.to_string()
+}
+
+fn replace_bool(src: &str, key: &str, value: bool) -> String {
+    let needle = format!("{} =", key);
+    let new_val = if value { "true" } else { "false" };
+    if let Some(pos) = src.find(&needle) {
+        let rest = &src[pos + needle.len()..];
+        let end = rest
+            .find(|c: char| c == ',' || c == '\n' || c == '}')
+            .unwrap_or(rest.len());
+        let value_start = pos + needle.len();
+        let value_end = value_start + end;
+        let mut result = String::new();
+        result.push_str(&src[..value_start]);
+        result.push(' ');
+        result.push_str(new_val);
+        result.push_str(&src[value_end..]);
+        result
+    } else {
+        if let Some(pos) = src.rfind('}') {
+            let mut result = String::new();
+            result.push_str(&src[..pos]);
+            result.push_str(&format!("        {} = {},\n", key, new_val));
+            result.push_str(&src[pos..]);
+            result
+        } else {
+            src.to_string()
+        }
+    }
+}
+```
+
+=== FILE: src/config/widgets/load.rs ===
+```
+//! Загрузка виджетов: чтение папки `widgets/` и парсинг `config.lua`
+//! каждого виджета в `WidgetEntry`.
+//!
+//! Одна ответственность: файловая система → `Vec<WidgetEntry>`.
+//! Сохранением занимается `save.rs`.
+//!
+//! ## `id` — из `config.lua`
+//!
+//! `id` виджета — **свойство виджета**, задаётся в `config.lua`:
+//! ```lua
+//! return {
+//!     id = "0",
+//!     type = "lua",
+//!     side = "left",
+//!     priority = 0,
+//!     ...
+//! }
+//! ```
+//!
+//! Если `id` в `config.lua` нет — fallback на имя папки (обратная
+//! совместимость со старыми виджетами, где `id` = имя папки).
+//!
+//! ## Порядок
+//!
+//! `entries` сортируются по `id` (лексикографически): `"0"`,
+//! `"1"`, `"clock"`, `"menu"`, `"tray"`, ... Панель грузит виджеты
+//! **в этом порядке**. Не по имени папки, не по `priority`.
+//!
+//! ## Если папки нет
+//!
+//! Создаётся. Виджет без `config.lua` пропускается (с предупреждением
+//! в stderr). Ошибка парсинга одного виджета не роняет загрузку
+//! остальных.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use mlua::{Lua, Table};
+
+use super::{ParamValue, Side, WidgetEntry, WidgetPrefs, WidgetsConfig};
+
+impl WidgetsConfig {
+    /// Загрузить все виджеты из `dir`. Если папки нет — создать.
+    ///
+    /// `entries` сортируются по `id` (из `config.lua`, fallback —
+    /// имя папки). Панель грузит виджеты в этом порядке.
+    pub fn load(dir: PathBuf) -> Result<Self, std::io::Error> {
+        std::fs::create_dir_all(&dir)?;
+        let mut entries = Vec::new();
+        let mut prefs = HashMap::new();
+
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let dir_name = match path.file_name().and_then(|s| s.to_str()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+
+            let config_path = path.join("config.lua");
+            if !config_path.exists() {
+                eprintln!(
+                    "[config] widget '{}' has no config.lua, skipping",
+                    dir_name
+                );
+                continue;
+            }
+
+            let widget_path = {
+                let p = path.join("widget.lua");
+                if p.exists() { Some(p) } else { None }
+            };
+
+            match load_one(&dir_name, &config_path, widget_path) {
+                Ok(e) => {
+                    prefs.insert(e.id.clone(), e.prefs);
+                    entries.push(e);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[config] failed to load widget '{}': {}",
+                        dir_name, e
+                    );
+                }
+            }
+        }
+
+        // Порядок загрузки — по `id` (лексикографически).
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+
+        Ok(Self { dir, entries, prefs })
+    }
+}
+
+/// Прочитать один `config.lua` и собрать `WidgetEntry`.
+///
+/// `dir_name` — имя папки (fallback для `id`, если в `config.lua`
+/// `id` не задан). `config_path` — путь к `config.lua` (обязательно).
+/// `widget_path` — путь к `widget.lua` (опционально).
+fn load_one(
+    dir_name: &str,
+    config_path: &Path,
+    widget_path: Option<PathBuf>,
+) -> Result<WidgetEntry, mlua::Error> {
+    let lua = Lua::new();
+    let chunk = lua.load(config_path).into_function()?;
+    let t: Table = chunk.call(())?;
+
+    // `id` — из `config.lua`, fallback — имя папки.
+    let id: String = match t.get::<String>("id") {
+        Ok(s) if !s.is_empty() => s,
+        _ => dir_name.to_string(),
+    };
+
+    let type_name: Option<String> = t.get("type").ok();
+    let side_s: String = t.get("side").unwrap_or_else(|_| "left".into());
+    let side = match side_s.as_str() {
+        "right" => Side::Right,
+        _ => Side::Left,
+    };
+    let priority: u32 = t.get("priority").unwrap_or(u32::MAX);
+    let prefs = WidgetPrefs { side, priority };
+    let enabled: bool = t.get("enabled").unwrap_or(true);
+    let tooltip_enabled: bool = t.get("tooltip_enabled").unwrap_or(true);
+
+    // Параметры: все ключи, кроме служебных.
+    let mut params: HashMap<String, ParamValue> = HashMap::new();
+    for pair in t.pairs::<String, mlua::Value>() {
+        let (k, v) = pair?;
+        if k == "id"
+            || k == "type"
+            || k == "side"
+            || k == "priority"
+            || k == "enabled"
+            || k == "tooltip_enabled"
+        {
+            continue;
+        }
+        let pv = match v {
+            mlua::Value::Integer(i) => Some(ParamValue::Int(i)),
+            mlua::Value::Number(n) => Some(ParamValue::Float(n)),
+            mlua::Value::String(s) => {
+                Some(ParamValue::Str(s.to_str().map(|x| x.to_string()).unwrap_or_default()))
+            }
+            mlua::Value::Boolean(b) => Some(ParamValue::Bool(b)),
+            _ => None,
+        };
+        if let Some(pv) = pv {
+            params.insert(k, pv);
+        }
+    }
+
+    Ok(WidgetEntry {
+        id,
+        config_path: config_path.to_path_buf(),
+        widget_path,
+        type_name,
+        prefs,
+        enabled,
+        tooltip_enabled,
+        params,
+    })
+}
+```
+
+=== FILE: src/config/widgets/mod.rs ===
+```
+//! Конфиг виджетов: папка `widgets/<dir>/` рядом с `config.lua`.
+//!
+//! В каждой папке:
+//! - `config.lua` (обязательно) — таблица: `id`, `type`, `side`,
+//!   `priority`, `enabled`, `tooltip_enabled`, `layer`, `alpha`,
+//!   `size_mode`, `length`, `margin`, плюс любые параметры виджета
+//!   (`format`, `text`, `font_size`, ...).
+//! - `widget.lua` (опционально) — код Lua-виджета.
+//!
+//! ## `id` — из `config.lua`
+//!
+//! `id` виджета — **свойство виджета**, задаётся в `config.lua`:
+//! ```lua
+//! return { id = "0", type = "lua", ... }
+//! ```
+//!
+//! Если `id` в `config.lua` нет — fallback на имя папки (обратная
+//! совместимость). Панель грузит виджеты **по порядку `id`**
+//! (лексикографически): `"0"`, `"1"`, `"clock"`, `"menu"`, ...
+//!
+//! ## Файлы
+//!
+//! - `load.rs` — `WidgetsConfig::load`, `load_one`: чтение папки и
+//!   парсинг `config.lua` в `WidgetEntry`. `id` — из `config.lua`
+//!   (fallback — имя папки). Сортировка `entries` — по `id`.
+//! - `save.rs` — `save_all`, `save_one`, `replace_key`: запись
+//!   `side`/`priority` обратно в `config.lua` merge'ом (не затирая
+//!   остальные поля).
+//! - `mod.rs` — структуры (`WidgetsConfig`, `WidgetEntry`,
+//!   `WidgetPrefs`, `Side`, `ParamValue`).
+//!
+//! `side`/`priority` сохраняются после drag виджета (см.
+//! `panel/drag.rs::place_widget_at` → `config.widgets.save_all`).
+
+pub mod load;
+pub mod save;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WidgetPrefs {
+    pub side: Side,
+    pub priority: u32,
+}
+
+/// Один виджет из папки `widgets/<dir>/`.
+///
+/// `id` — из `config.lua` (`return { id = "0", ... }`). Если `id`
+/// не задан — fallback на имя папки (`<dir>`). Панель грузит виджеты
+/// по порядку `id`.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WidgetEntry {
+    /// `id` виджета. Из `config.lua` (`id = "0"`), fallback — имя
+    /// папки. Используется в `Widget::id()`, `prefs` (ключ),
+    /// `index_of`, `set_socket_for`, `notify_socket_ready`.
+    pub id: String,
+    /// Путь к `config.lua` (обязательно).
+    pub config_path: PathBuf,
+    /// Путь к `widget.lua` (опционально).
+    pub widget_path: Option<PathBuf>,
+    /// `type` из `config.lua` (например, "lua").
+    pub type_name: Option<String>,
+    /// `side`/`priority` из `config.lua` (по умолчанию left/MAX).
+    /// Ключ `prefs` — `id` (из `config.lua`).
+    pub prefs: WidgetPrefs,
+    /// Включён ли виджет. Если `false` — `factory` его пропускает.
+    pub enabled: bool,
+    /// Показывать ли тултип. Если `false` — панель не зовёт
+    /// `Widget::tooltip` у этого виджета.
+    pub tooltip_enabled: bool,
+    /// Сырая таблица параметров из `config.lua` (всё, кроме
+    /// служебных: `id`, `type`, `side`, `priority`, `enabled`,
+    /// `tooltip_enabled`).
+    pub params: HashMap<String, ParamValue>,
+}
+
+/// Значения параметров виджета, прочитанные из `config.lua`.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum ParamValue {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WidgetsConfig {
+    /// Папка `widgets/` рядом с `config.lua`.
+    #[allow(dead_code)]
+    pub dir: PathBuf,
+    /// Все виджеты, найденные в `dir`, отсортированные по `id`
+    /// (лексикографически). Панель грузит их в этом порядке.
+    pub entries: Vec<WidgetEntry>,
+    /// Только `side`/`priority` по `id` (для `Panel::apply_prefs`).
+    pub prefs: HashMap<String, WidgetPrefs>,
+}
+```
+
+=== FILE: src/config/widgets/save.rs ===
+```
+//! Сохранение `side`/`priority` виджета обратно в его `config.lua`
+//! (merge, без затирания остальных полей).
+
+use std::collections::HashMap;
+
+use super::{Side, WidgetPrefs, WidgetsConfig};
+
+impl WidgetsConfig {
+    pub fn save_all(
+        &self,
+        prefs: &HashMap<String, WidgetPrefs>,
+    ) -> Result<(), std::io::Error> {
+        for e in &self.entries {
+            let p = match prefs.get(&e.id) {
+                Some(p) => *p,
+                None => continue,
+            };
+            let side = match p.side {
+                Side::Left => "left",
+                Side::Right => "right",
+            };
+            let src = std::fs::read_to_string(&e.config_path)?;
+            let mut out = replace_key(&src, "side", &format!("\"{}\"", side));
+            out = replace_key(&out, "priority", &p.priority.to_string());
+            std::fs::write(&e.config_path, out)?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn save_one(
+        &self,
+        id: &str,
+        prefs: &HashMap<String, WidgetPrefs>,
+    ) -> Result<(), std::io::Error> {
+        let e = match self.entries.iter().find(|e| e.id == id) {
+            Some(e) => e,
+            None => return Ok(()),
+        };
+        let p = match prefs.get(id) {
+            Some(p) => *p,
+            None => return Ok(()),
+        };
+        let side = match p.side {
+            Side::Left => "left",
+            Side::Right => "right",
+        };
+        let src = std::fs::read_to_string(&e.config_path)?;
+        let mut out = replace_key(&src, "side", &format!("\"{}\"", side));
+        out = replace_key(&out, "priority", &p.priority.to_string());
+        std::fs::write(&e.config_path, out)?;
+        Ok(())
+    }
+}
+
+fn replace_key(src: &str, key: &str, value: &str) -> String {
+    let needle = format!("{} =", key);
+    if let Some(pos) = src.find(&needle) {
+        let rest = &src[pos + needle.len()..];
+        let end = rest
+            .find(|c: char| c == ',' || c == '\n' || c == '}')
+            .unwrap_or(rest.len());
+        let value_start = pos + needle.len();
+        let value_end = value_start + end;
+        let mut result = String::new();
+        result.push_str(&src[..value_start]);
+        result.push(' ');
+        result.push_str(value);
+        result.push_str(&src[value_end..]);
+        result
+    } else {
+        if let Some(pos) = src.rfind('}') {
+            let mut result = String::new();
+            result.push_str(&src[..pos]);
+            result.push_str(&format!("    {} = {},\n", key, value));
+            result.push_str(&src[pos..]);
+            result
+        } else {
+            src.to_string()
+        }
+    }
+}
+```
+
+=== FILE: src/main.rs ===
+```
+//! nspanel — панель NSDE на тулките nstk.
+
+mod app;
+mod bridge;
+mod config;
+mod panel;
+mod widget;
+
+fn main() {
+    if let Err(e) = app::run() {
+        eprintln!("nspanel: fatal error: {e}");
+        std::process::exit(1);
+    }
+}
+```
+
+=== FILE: src/panel/drag.rs ===
+```
+//! Чистая логика размещения вдоль панели (полоса вставки, индекс).
+//!
+//! Сам drag делает `nstk`: `Field::handle_press` ставит `dragging`
+//! и `drag_offset`, `Field::handle_motion` двигает `x/y`.
+
+use nstk::geometry::Rect;
+
+/// Состояние drag виджета панели.
+#[derive(Debug, Clone, Copy)]
+pub struct WidgetDragState {
+    pub original_index: usize,
+    /// Координата вдоль панели для полосы вставки.
+    pub strip: i32,
+}
+
+pub fn drag_main(root_x: i32, root_y: i32, area: Rect, vertical: bool) -> i32 {
+    if vertical {
+        root_y - area.y
+    } else {
+        root_x - area.x
+    }
+}
+
+pub fn strip_coord(
+    coord: i32,
+    panel_len: i32,
+    vertical: bool,
+    layout_items: &[(String, Rect, i32)],
+    drag_from: Option<usize>,
+) -> i32 {
+    let others: Vec<(i32, i32)> = layout_items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != drag_from)
+        .map(|(_, (_, r, _))| {
+            if vertical {
+                (r.y, r.y + r.h)
+            } else {
+                (r.x, r.x + r.w)
+            }
+        })
+        .collect();
+
+    if others.is_empty() {
+        return coord.clamp(0, panel_len);
+    }
+
+    let first_start = others[0].0;
+    let last_end = others.last().unwrap().1;
+
+    let dist_left = coord.abs();
+    let dist_first = (coord - first_start).abs();
+    if dist_left < dist_first {
+        return 0;
+    }
+    let dist_right = (panel_len - coord).abs();
+    let dist_last = (coord - last_end).abs();
+    if dist_right < dist_last {
+        return panel_len;
+    }
+
+    coord.clamp(0, panel_len)
+}
+
+pub fn insert_index(
+    strip: i32,
+    to_left: bool,
+    panel_len: i32,
+    positions: &[i32],
+    sizes: &[i32],
+) -> usize {
+    let mid = panel_len / 2;
+
+    let mut left_count = 0;
+    for i in 0..positions.len() {
+        if positions[i] + sizes[i] / 2 < mid {
+            left_count += 1;
+        } else {
+            break;
+        }
+    }
+
+    if to_left {
+        let mut at = left_count;
+        for k in 0..left_count {
+            if positions[k] + sizes[k] / 2 > strip {
+                at = k;
+                break;
+            }
+        }
+        at
+    } else {
+        let mut at = positions.len();
+        for k in left_count..positions.len() {
+            if positions[k] + sizes[k] / 2 > strip {
+                at = k;
+                break;
+            }
+        }
+        at
+    }
+}
+```
+
+=== FILE: src/panel/input.rs ===
+```
+//! Ввод: панель передаёт события виджетам + drag виджетов (через `nstk`).
+
+use nstk::field::{Invalidate, Theme};
+
+use crate::widget::{EventResult, WidgetEvent};
+
+use super::Panel;
+
+impl Panel {
+    pub fn widget_index_at(&self, x: i32, y: i32) -> Option<usize> {
+        let pf = self.panel_field();
+        let mut best: Option<(usize, u8)> = None;
+        for (i, child) in pf.children.iter().enumerate() {
+            if i >= self.widgets.len() {
+                break;
+            }
+            if !child.visible {
+                continue;
+            }
+            if !child.rect().contains(x, y) {
+                continue;
+            }
+            let layer = child.layer();
+            let better = match best {
+                None => true,
+                Some((_, bl)) => {
+                    // Оверлей панели (layer == 1) не перекрывает обычные виджеты (layer == 0),
+                    // но виджеты поверх оверлея (layer >= 2) имеют приоритет.
+                    if bl == 0 && layer == 1 {
+                        false
+                    } else if bl == 1 && layer == 0 {
+                        true
+                    } else {
+                        layer > bl
+                    }
+                }
+            };
+            if better {
+                best = Some((i, layer));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    pub fn local_at(&self, idx: usize, x: i32, y: i32) -> (i32, i32) {
+        let pf = self.panel_field();
+        let field = &pf.children[idx];
+        (x - field.x, y - field.y)
+    }
+
+    fn normal_widget_index_at(&self, lx: i32, ly: i32) -> Option<usize> {
+        let pf = self.panel_field();
+        for (i, child) in pf.children.iter().enumerate() {
+            if i >= self.widgets.len() {
+                break;
+            }
+            if self.widgets[i].layer() != 0 {
+                continue;
+            }
+            if !child.visible {
+                continue;
+            }
+            if child.rect().contains(lx, ly) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn handle_press(&mut self, x: i32, y: i32, button: u8) -> bool {
+        if button != 1 || self.widget_drag.is_some() {
+            return false;
+        }
+        if self.widgets_locked {
+            return false;
+        }
+        if !self.area().contains(x, y) {
+            return false;
+        }
+        let area = self.area();
+        let lx = x - area.x;
+        let ly = y - area.y;
+
+        let Some(idx) = self.normal_widget_index_at(lx, ly) else {
+            return false;
+        };
+
+        let hidden = self.hide_overlays();
+
+        let child = &mut self.root.children[self.panel_idx].children[idx];
+        let (wlx, wly) = (lx - child.x, ly - child.y);
+        if !child.handle_press(wlx, wly, button) {
+            self.restore_overlays(&hidden);
+            return false;
+        }
+
+        eprintln!(
+            "[click] widget='{}' idx={} button={} root=({},{}) local=({},{})",
+            self.widgets[idx].id(), idx, button, x, y, lx, ly
+        );
+        self.hidden_overlays = hidden;
+        self.begin_widget_drag(idx, x, y);
+        self.create_insert_line();
+        let strip = self.widget_drag.map(|d| d.strip).unwrap_or(0);
+        self.move_insert_line(strip);
+        true
+    }
+
+    pub fn handle_motion(&mut self, x: i32, y: i32) -> bool {
+        if self.widget_drag.is_none() {
+            return false;
+        }
+        let area = self.area();
+        let lx = x - area.x;
+        let ly = y - area.y;
+
+        let Some(d) = self.widget_drag else {
+            return false;
+        };
+        let idx = d.original_index;
+
+        let vertical = self.is_vertical();
+        let thickness = self.panel_thickness() as i32;
+        if let Some(f) = self.root.children[self.panel_idx].children.get_mut(idx) {
+            let _ = f.handle_motion(0, 0, lx, ly);
+            if vertical {
+                let cx = (thickness - f.w) / 2;
+                f.set_position(cx, f.y);
+            } else {
+                let cy = (thickness - f.h) / 2;
+                f.set_position(f.x, cy);
+            }
+        }
+
+        self.update_widget_drag(x, y);
+        let strip = self.widget_drag.map(|d| d.strip).unwrap_or(0);
+        self.move_insert_line(strip);
+        true
+    }
+
+    pub fn handle_release(
+        &mut self,
+        _x: i32,
+        _y: i32,
+    ) -> Option<std::collections::HashMap<String, crate::config::widgets::WidgetPrefs>> {
+        if self.widget_drag.is_none() {
+            return None;
+        }
+        let hidden = std::mem::take(&mut self.hidden_overlays);
+        self.remove_insert_line();
+        let prefs = self.finish_widget_drag();
+        self.reflow();
+        self.restore_overlays(&hidden);
+        eprintln!("[release] drag finished, {} prefs updated", prefs.len());
+        Some(prefs)
+    }
+
+    pub fn dispatch(&mut self, ev: WidgetEvent, theme: &Theme) -> EventResult {
+        match ev {
+            WidgetEvent::Click { x, y, root_x, root_y, button } => {
+                let lx = x - self.area().x;
+                let ly = y - self.area().y;
+                let Some(idx) = self.widget_index_at(lx, ly) else {
+                    return EventResult::None;
+                };
+                eprintln!(
+                    "[click] widget='{}' idx={} button={} (no drag: locked or busy)",
+                    self.widgets[idx].id(), idx, button
+                );
+                let (wlx, wly) = self.local_at(idx, lx, ly);
+                self.dispatch_to(
+                    idx,
+                    WidgetEvent::Click { x: wlx, y: wly, root_x, root_y, button },
+                    theme,
+                )
+            }
+            WidgetEvent::Release { x, y, root_x, root_y, button } => {
+                let lx = x - self.area().x;
+                let ly = y - self.area().y;
+                let Some(idx) = self.widget_index_at(lx, ly) else {
+                    return EventResult::None;
+                };
+                let (wlx, wly) = self.local_at(idx, lx, ly);
+                self.dispatch_to(
+                    idx,
+                    WidgetEvent::Release { x: wlx, y: wly, root_x, root_y, button },
+                    theme,
+                )
+            }
+            WidgetEvent::Hover { x, y, root_x, root_y } => {
+                let lx = x - self.area().x;
+                let ly = y - self.area().y;
+                let Some(idx) = self.widget_index_at(lx, ly) else {
+                    if self.clear_hover() {
+                        return EventResult::Handled;
+                    }
+                    return EventResult::None;
+                };
+                let (wlx, wly) = self.local_at(idx, lx, ly);
+                self.dispatch_to(
+                    idx,
+                    WidgetEvent::Hover { x: wlx, y: wly, root_x, root_y },
+                    theme,
+                )
+            }
+            WidgetEvent::Scroll { x, y, root_x, root_y, dir } => {
+                let lx = x - self.area().x;
+                let ly = y - self.area().y;
+                let Some(idx) = self.widget_index_at(lx, ly) else {
+                    return EventResult::None;
+                };
+                let (wlx, wly) = self.local_at(idx, lx, ly);
+                self.dispatch_to(
+                    idx,
+                    WidgetEvent::Scroll { x: wlx, y: wly, root_x, root_y, dir },
+                    theme,
+                )
+            }
+            WidgetEvent::HoverLeave => {
+                if self.clear_hover() {
+                    EventResult::Handled
+                } else {
+                    EventResult::None
+                }
+            }
+            WidgetEvent::Key { .. } => EventResult::None,
+            WidgetEvent::SocketReady | WidgetEvent::Timer | WidgetEvent::Custom(_) => {
+                EventResult::None
+            }
+        }
+    }
+
+    pub fn dispatch_to(
+        &mut self,
+        idx: usize,
+        ev: WidgetEvent,
+        theme: &Theme,
+    ) -> EventResult {
+        if idx >= self.widgets.len() {
+            return EventResult::None;
+        }
+        let field = &mut self.root.children[self.panel_idx].children[idx];
+        let result = self.widgets[idx].on_event(field, ev);
+        self.apply_result(idx, result, theme)
+    }
+
+    fn apply_result(
+        &mut self,
+        idx: usize,
+        result: EventResult,
+        theme: &Theme,
+    ) -> EventResult {
+        match &result {
+            EventResult::None => {}
+            EventResult::Handled => {
+                if let Some(field) = self.root.children[self.panel_idx].children.get_mut(idx) {
+                    field.invalidate(Invalidate::Recursive);
+                }
+                self.root.mark_dirty();
+            }
+            EventResult::OpenMenu(_) | EventResult::OpenPopup(_) | EventResult::ClosePopup => {
+                return result;
+            }
+            EventResult::Custom(_) => {
+                if let Some(field) = self.root.children[self.panel_idx].children.get_mut(idx) {
+                    field.invalidate(Invalidate::Recursive);
+                }
+                self.root.mark_dirty();
+                return result;
+            }
+            EventResult::Quit => {
+                return EventResult::Quit;
+            }
+        }
+        let _ = theme;
+        result
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        let mut any = false;
+        let panel_children = &mut self.root.children[self.panel_idx].children;
+        let widgets = &mut self.widgets;
+        for i in 0..widgets.len() {
+            let r = widgets[i].on_event(&mut panel_children[i], WidgetEvent::HoverLeave);
+            if r.needs_render() {
+                any = true;
+                panel_children[i].invalidate(Invalidate::Recursive);
+            }
+        }
+        if any {
+            self.root.mark_dirty();
+        }
+        any
+    }
+}
+
+```
+
+=== FILE: src/panel/layout/drag.rs ===
+```
+//! Drag виджета вдоль панели.
+
+use std::collections::HashMap;
+
+use nstk::Rect;
+
+use crate::config::widgets::WidgetPrefs;
+
+use super::super::Panel;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WidgetDragState {
+    pub original_index: usize,
+    pub strip: i32,
+}
+
+pub fn drag_main(root_x: i32, root_y: i32, area: Rect, vertical: bool) -> i32 {
+    if vertical {
+        root_y - area.y
+    } else {
+        root_x - area.x
+    }
+}
+
+pub fn is_left_side(coord: i32, panel_len: i32) -> bool {
+    coord < panel_len / 2
+}
+
+/// Ближайший край (виджета или панели 0/panel_len) к coord.
+pub fn nearest_edge(
+    coord: i32,
+    vertical: bool,
+    panel_len: i32,
+    layout_items: &[(String, Rect, i32)],
+) -> i32 {
+    let mut best = if coord < panel_len / 2 { 0 } else { panel_len };
+    let mut best_d = (best - coord).abs();
+    for (_, r, _) in layout_items {
+        let (a, b) = if vertical {
+            (r.y, r.y + r.h)
+        } else {
+            (r.x, r.x + r.w)
+        };
+        for e in [a, b] {
+            let d = (e - coord).abs();
+            if d < best_d {
+                best_d = d;
+                best = e;
+            }
+        }
+    }
+    best
+}
+
+pub fn insert_index(
+    strip: i32,
+    to_left: bool,
+    panel_len: i32,
+    positions: &[i32],
+    sizes: &[i32],
+) -> usize {
+    let mid = panel_len / 2;
+
+    let mut left_count = 0;
+    for i in 0..positions.len() {
+        if positions[i] + sizes[i] / 2 < mid {
+            left_count += 1;
+        } else {
+            break;
+        }
+    }
+
+    if to_left {
+        let mut at = left_count;
+        for k in 0..left_count {
+            if positions[k] + sizes[k] / 2 > strip {
+                at = k;
+                break;
+            }
+        }
+        at
+    } else {
+        let mut at = positions.len();
+        for k in left_count..positions.len() {
+            if positions[k] + sizes[k] / 2 > strip {
+                at = k;
+                break;
+            }
+        }
+        at
+    }
+}
+
+impl Panel {
+    pub fn begin_widget_drag(&mut self, idx: usize, root_x: i32, root_y: i32) {
+        let area = self.area();
+        let vertical = self.is_vertical();
+        let panel_len = self.panel_len();
+        let coord_main = drag_main(root_x, root_y, area, vertical);
+        let (layout, _drag_pos) = self.normal_layout_without_drag();
+        let strip = nearest_edge(coord_main, vertical, panel_len, &layout);
+        self.widget_drag = Some(WidgetDragState {
+            original_index: idx,
+            strip,
+        });
+    }
+
+    pub fn update_widget_drag(&mut self, root_x: i32, root_y: i32) {
+        let Some(mut d) = self.widget_drag else {
+            return;
+        };
+        let area = self.area();
+        let vertical = self.is_vertical();
+        let panel_len = self.panel_len();
+        let coord_main = drag_main(root_x, root_y, area, vertical);
+
+        let (layout, _drag_pos) = self.normal_layout_without_drag();
+        let strip = nearest_edge(coord_main, vertical, panel_len, &layout);
+        d.strip = strip;
+        self.widget_drag = Some(d);
+    }
+
+    pub fn finish_widget_drag(&mut self) -> HashMap<String, WidgetPrefs> {
+        let Some(d) = self.widget_drag.take() else {
+            return HashMap::new();
+        };
+        eprintln!("[finish] idx={} strip={}", d.original_index, d.strip);
+        self.place_widget_at(d.original_index, d.strip);
+        self.prefs_for_current()
+    }
+
+    pub fn place_widget_at(&mut self, index: usize, strip: i32) {
+        if index >= self.widgets.len() {
+            return;
+        }
+        if self.widgets[index].layer() != 0 {
+            return;
+        }
+        let panel_len = self.panel_len();
+        let vertical = self.is_vertical();
+
+        eprintln!(
+            "[place] idx={} strip={} panel_len={} vertical={}",
+            index, strip, panel_len, vertical
+        );
+
+        let w = self.widgets.remove(index);
+        let _pos = self.positions.remove(index);
+        let field = self.root.children[self.panel_idx].children.remove(index);
+
+        self.reflow();
+
+        let mut normal = self.normal_indices();
+        normal.sort_by_key(|&i| self.positions[i]);
+        let fields = &self.root.children[self.panel_idx].children;
+        let normal_positions: Vec<i32> = normal.iter().map(|&i| self.positions[i]).collect();
+        let normal_sizes: Vec<i32> = normal
+            .iter()
+            .map(|&i| Self::field_size(fields, i, vertical))
+            .collect();
+        let to_left = is_left_side(strip, panel_len);
+        let insert_at_normal =
+            insert_index(strip, to_left, panel_len, &normal_positions, &normal_sizes);
+
+        eprintln!(
+            "[place] to_left={} insert_at_normal={} normal_positions={:?} normal_sizes={:?}",
+            to_left, insert_at_normal, normal_positions, normal_sizes
+        );
+
+        let insert_at_global = if insert_at_normal < normal.len() {
+            normal[insert_at_normal]
+        } else {
+            self.widgets.len()
+        };
+
+        self.widgets.insert(insert_at_global, w);
+        self.root.children[self.panel_idx]
+            .children
+            .insert(insert_at_global, field);
+        self.positions
+            .insert(insert_at_global, strip.clamp(0, panel_len));
+
+        self.reflow();
+    }
+}
+```
+
+=== FILE: src/panel/layout/geom.rs ===
+```
+//! Геометрия и раскладка: размеры, прямоугольники, `layout_items`,
+//! `apply_positions`, `normal_indices`.
+
+use nstk::{Field, Rect};
+
+use crate::config::widgets::Side;
+use crate::widget::Widget;
+
+use super::super::Panel;
+
+impl Panel {
+    pub(super) fn field_size(fields: &[Box<Field>], idx: usize, vertical: bool) -> i32 {
+        let f = &fields[idx];
+        if vertical { f.h } else { f.w }
+    }
+
+    pub(crate) fn widget_rect(main_pos: i32, w: i32, h: i32, vertical: bool) -> Rect {
+        if vertical {
+            Rect::new(0, main_pos, w, h)
+        } else {
+            Rect::new(main_pos, 0, w, h)
+        }
+    }
+
+    pub(crate) fn normal_indices(&self) -> Vec<usize> {
+        (0..self.widgets.len())
+            .filter(|&i| self.widgets[i].layer() == 0)
+            .collect()
+    }
+
+    pub fn layout_items(&self) -> Vec<(String, Rect, i32)> {
+        let vertical = self.is_vertical();
+        let panel_len = self.panel_len();
+        let thickness = self.panel_thickness() as i32;
+        let drag_from = self.widget_drag.map(|d| d.original_index);
+        let drag_strip = self.widget_drag.map(|d| d.strip).unwrap_or(0);
+
+        let fields = &self.root.children[self.panel_idx].children;
+        let mut out = Vec::with_capacity(self.widgets.len());
+        for i in 0..self.widgets.len() {
+            let layer = self.widgets[i].layer();
+            let f = &fields[i];
+
+            let (r, main_pos) = if layer > 0 {
+                let (w, h) = if vertical {
+                    (thickness, panel_len)
+                } else {
+                    (panel_len, thickness)
+                };
+                (Self::widget_rect(0, w, h, vertical), 0)
+            } else {
+                let main_pos = if Some(i) == drag_from {
+                    drag_strip
+                } else {
+                    self.positions[i]
+                };
+                (Self::widget_rect(main_pos, f.w, f.h, vertical), main_pos)
+            };
+
+            out.push((self.widgets[i].id().to_string(), r, main_pos));
+        }
+        out
+    }
+
+    pub fn normal_layout_without_drag(&self) -> (Vec<(String, Rect, i32)>, usize) {
+        let vertical = self.is_vertical();
+        let drag_from = self.widget_drag.map(|d| d.original_index);
+
+        let fields = &self.root.children[self.panel_idx].children;
+        let mut out = Vec::new();
+        let mut drag_pos_in_out = 0usize;
+        for i in 0..self.widgets.len() {
+            if self.widgets[i].layer() != 0 {
+                continue;
+            }
+            if Some(i) == drag_from {
+                drag_pos_in_out = out.len();
+                continue;
+            }
+            let f = &fields[i];
+            let main_pos = self.positions[i];
+            let r = Self::widget_rect(main_pos, f.w, f.h, vertical);
+            out.push((self.widgets[i].id().to_string(), r, main_pos));
+        }
+        (out, drag_pos_in_out)
+    }
+
+    pub(super) fn apply_positions(&mut self) {
+        let vertical = self.is_vertical();
+        let thickness = self.panel_thickness() as i32;
+        for (i, pos) in self.positions.iter().enumerate() {
+            if let Some(d) = self.widget_drag {
+                if d.original_index == i {
+                    continue;
+                }
+            }
+            if let Some(f) = self.root.children[self.panel_idx].children.get_mut(i) {
+                if vertical {
+                    let cx = (thickness - f.w) / 2;
+                    f.set_position(cx, *pos);
+                } else {
+                    let cy = (thickness - f.h) / 2;
+                    f.set_position(*pos, cy);
+                }
+            }
+        }
+        self.root.mark_dirty();
+    }
+}
+```
+
+=== FILE: src/panel/layout/mod.rs ===
+```
+//! Раскладка виджетов вдоль панели + drag.
+
+pub mod drag;
+pub mod geom;
+pub mod prefs;
+```
+
+=== FILE: src/panel/layout/prefs.rs ===
+```
+//! `side`/`priority`: `apply_prefs`, `prefs_for_current`, `reflow`,
+//! `split_by_side`.
+
+use std::collections::HashMap;
+
+use crate::config::widgets::{Side, WidgetPrefs};
+use crate::widget::Widget;
+
+use super::super::Panel;
+
+impl Panel {
+    pub fn apply_prefs(&mut self, prefs: &HashMap<String, WidgetPrefs>) {
+        self.prefs = prefs.clone();
+        let vertical = self.is_vertical();
+        let panel_len = self.panel_len();
+        let normal = self.normal_indices();
+        let (left, right) = split_by_side(&self.widgets, &self.prefs, &normal);
+
+        let fields = &self.root.children[self.panel_idx].children;
+        let mut positions = vec![0i32; self.widgets.len()];
+        let mut cursor = 0i32;
+        for &i in &left {
+            positions[i] = cursor;
+            cursor += Self::field_size(fields, i, vertical);
+        }
+        let mut cursor = panel_len;
+        for &i in &right {
+            cursor -= Self::field_size(fields, i, vertical);
+            positions[i] = cursor;
+        }
+        self.positions = positions;
+        self.apply_positions();
+    }
+
+    pub fn prefs_for_current(&self) -> HashMap<String, WidgetPrefs> {
+        let vertical = self.is_vertical();
+        let panel_len = self.panel_len();
+        let mid = panel_len / 2;
+        let normal = self.normal_indices();
+
+        let mut out: HashMap<String, WidgetPrefs> = HashMap::new();
+        if normal.is_empty() {
+            return out;
+        }
+
+        let fields = &self.root.children[self.panel_idx].children;
+        let mut left: Vec<(usize, i32)> = Vec::new();
+        let mut right: Vec<(usize, i32)> = Vec::new();
+        for &i in &normal {
+            let pos = self.positions[i];
+            let size = Self::field_size(fields, i, vertical);
+            let center = pos + size / 2;
+            if center < mid {
+                left.push((i, pos));
+            } else {
+                right.push((i, pos));
+            }
+        }
+
+        left.sort_by_key(|(_, p)| *p);
+        for (prio, (i, _)) in left.iter().enumerate() {
+            out.insert(
+                self.widgets[*i].id().to_string(),
+                WidgetPrefs { side: Side::Left, priority: prio as u32 },
+            );
+        }
+
+        right.sort_by_key(|(_, p)| -*p);
+        for (prio, (i, _)) in right.iter().enumerate() {
+            out.insert(
+                self.widgets[*i].id().to_string(),
+                WidgetPrefs { side: Side::Right, priority: prio as u32 },
+            );
+        }
+        out
+    }
+
+    pub fn reflow(&mut self) {
+        let vertical = self.is_vertical();
+        let panel_len = self.panel_len();
+        let mid = panel_len / 2;
+        let normal = self.normal_indices();
+
+        let fields = &self.root.children[self.panel_idx].children;
+        let mut left: Vec<usize> = Vec::new();
+        let mut right: Vec<usize> = Vec::new();
+        for &i in &normal {
+            let pos = self.positions[i];
+            let size = Self::field_size(fields, i, vertical);
+            let center = pos + size / 2;
+            if center < mid {
+                left.push(i);
+            } else {
+                right.push(i);
+            }
+        }
+
+        let mut out = self.positions.clone();
+
+        left.sort_by_key(|&i| self.positions[i]);
+        let mut cursor = 0i32;
+        for &i in &left {
+            out[i] = cursor;
+            cursor += Self::field_size(fields, i, vertical);
+        }
+
+        // right: priority=0 — ближе к краю (больше pos). Сортируем по pos
+        // убыванию, чтобы priority=0 остался с большим pos. НЕ `rev()`:
+        // `rev()` переворачивает и ломает восстановление из config.lua.
+        right.sort_by_key(|&i| std::cmp::Reverse(self.positions[i]));
+        let mut cursor = panel_len;
+        for &i in &right {
+            cursor -= Self::field_size(fields, i, vertical);
+            out[i] = cursor;
+        }
+
+        for i in 0..self.widgets.len() {
+            if self.widgets[i].layer() > 0 {
+                out[i] = 0;
+            }
+        }
+        self.positions = out;
+        self.apply_positions();
+    }
+}
+
+/// `left` и `right` — по возрастанию `priority`.
+pub fn split_by_side(
+    widgets: &[Box<dyn Widget>],
+    prefs: &HashMap<String, WidgetPrefs>,
+    normal: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut left: Vec<(usize, u32)> = Vec::new();
+    let mut right: Vec<(usize, u32)> = Vec::new();
+    for &i in normal {
+        let w = &widgets[i];
+        let id = w.id();
+        let p = prefs.get(id).copied().unwrap_or(WidgetPrefs {
+            side: Side::Left,
+            priority: u32::MAX,
+        });
+        match p.side {
+            Side::Left => left.push((i, p.priority)),
+            Side::Right => right.push((i, p.priority)),
+        }
+    }
+    left.sort_by_key(|(_, p)| *p);
+    right.sort_by_key(|(_, p)| *p);
+    (
+        left.into_iter().map(|(i, _)| i).collect(),
+        right.into_iter().map(|(i, _)| i).collect(),
+    )
+}
+```
+
+=== FILE: src/panel/mod.rs ===
+```
+//! Панель: `root` (Dock-окно) + `panel_field` + `widgets`.
+
+pub mod input;
+pub mod layout;
+pub mod render;
+pub mod sockets;
+
+use std::collections::HashMap;
+
+use nstk::{Field, Rect, Timer};
+
+use crate::config::widgets::WidgetPrefs;
+use crate::widget::Widget;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelPosition {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+pub struct Panel {
+    pub root: Field,
+    pub panel_idx: usize,
+    pub widgets: Vec<Box<dyn Widget>>,
+    pub positions: Vec<i32>,
+    pub prefs: HashMap<String, WidgetPrefs>,
+    pub position: PanelPosition,
+    pub show_borders: bool,
+    pub widgets_locked: bool,
+    pub widget_drag: Option<layout::drag::WidgetDragState>,
+    pub insert_line: bool,
+    pub hidden_overlays: Vec<usize>,
+    pub timers: Vec<(usize, Timer)>,
+}
+
+impl Panel {
+    pub fn new(root: Field, panel_idx: usize, position: PanelPosition) -> Self {
+        Self {
+            root,
+            panel_idx,
+            widgets: Vec::new(),
+            positions: Vec::new(),
+            prefs: HashMap::new(),
+            position,
+            show_borders: true,
+            widgets_locked: true,
+            widget_drag: None,
+            insert_line: false,
+            hidden_overlays: Vec::new(),
+            timers: Vec::new(),
+        }
+    }
+
+    pub fn panel_field(&self) -> &Field {
+        &self.root.children[self.panel_idx]
+    }
+
+    pub fn panel_field_mut(&mut self) -> &mut Field {
+        &mut self.root.children[self.panel_idx]
+    }
+
+    pub fn area(&self) -> Rect {
+        self.root.rect()
+    }
+
+    pub fn add_widget(&mut self, mut widget: Box<dyn Widget>, field: Field) -> usize {
+        let idx = self.widgets.len();
+        if let Some(timer) = widget.take_timer() {
+            self.register_timer(idx, timer);
+        }
+        self.widgets.push(widget);
+        self.root.children[self.panel_idx].add_child(field);
+        self.positions.push(0);
+        idx
+    }
+
+    pub fn widget_ids(&self) -> Vec<String> {
+        self.widgets.iter().map(|w| w.id().to_string()).collect()
+    }
+
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.widgets.iter().position(|w| w.id() == id)
+    }
+
+    pub fn is_vertical(&self) -> bool {
+        matches!(self.position, PanelPosition::Left | PanelPosition::Right)
+    }
+
+    pub fn panel_len(&self) -> i32 {
+        let pf = self.panel_field();
+        if self.is_vertical() { pf.h } else { pf.w }
+    }
+
+    pub fn panel_thickness(&self) -> u32 {
+        let pf = self.panel_field();
+        if self.is_vertical() { pf.w as u32 } else { pf.h as u32 }
+    }
+
+    pub fn widget_count(&self) -> usize {
+        self.widgets.len()
+    }
+
+    pub fn refresh_sizes(&mut self) -> bool {
+        let thickness = self.panel_thickness();
+        let vertical = self.is_vertical();
+        let panel_len = self.panel_len();
+        let mut any = false;
+
+        let panel_children = &mut self.root.children[self.panel_idx].children;
+        let widgets = &mut self.widgets;
+
+        for i in 0..widgets.len() {
+            let field = &mut panel_children[i];
+            if widgets[i].refresh_size(field, panel_len, thickness, vertical) {
+                any = true;
+            }
+        }
+
+        if any {
+            self.reflow();
+        }
+        any
+    }
+
+    pub fn register_timer(&mut self, idx: usize, timer: Timer) {
+        self.timers.retain(|(i, _)| *i != idx);
+        self.timers.push((idx, timer));
+    }
+
+    pub fn remove_timer(&mut self, idx: usize) {
+        self.timers.retain(|(i, _)| *i != idx);
+    }
+
+    pub fn next_tick(&self) -> Option<std::time::Instant> {
+        self.timers
+            .iter()
+            .filter_map(|(_, t)| t.next_tick())
+            .min()
+    }
+
+    pub fn tick_timers(&mut self, now: std::time::Instant, theme: &nstk::field::Theme) -> bool {
+        let mut fired: Vec<usize> = Vec::new();
+        for (idx, timer) in self.timers.iter_mut() {
+            if timer.tick(now) {
+                fired.push(*idx);
+            }
+        }
+
+        let mut any = false;
+        for idx in fired {
+            let r = self.dispatch_to(idx, crate::widget::WidgetEvent::Timer, theme);
+            if r.needs_render() {
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub fn take_widget_pending_action(&mut self, id: &str) -> Option<String> {
+        if let Some(idx) = self.index_of(id) {
+            self.widgets[idx].take_pending_action()
+        } else {
+            None
+        }
+    }
+
+    pub fn set_locked_state(&mut self, panel_locked: bool, widgets_locked: bool) {
+        for w in &mut self.widgets {
+            w.set_locked_state(panel_locked, widgets_locked);
+        }
+        let panel_children = &mut self.root.children[self.panel_idx].children;
+        for field in panel_children.iter() {
+            if widgets_locked {
+                field.lock_drag();
+            } else {
+                field.unlock_drag();
+            }
+        }
+    }
+
+    pub fn hide_overlays(&mut self) -> Vec<usize> {
+        let widgets_len = self.widgets.len();
+        let children = &mut self.root.children[self.panel_idx].children;
+        let mut was_visible = Vec::new();
+        for (i, field) in children.iter_mut().enumerate() {
+            if i >= widgets_len {
+                break;
+            }
+            if self.widgets[i].layer() > 0 {
+                if field.visible {
+                    was_visible.push(i);
+                    field.set_visible(false);
+                }
+                field.set_draggable(false);
+            }
+        }
+        self.root.mark_dirty();
+        was_visible
+    }
+
+    pub fn restore_overlays(&mut self, was_visible: &[usize]) {
+        let widgets_locked = self.widgets_locked;
+        let children = &mut self.root.children[self.panel_idx].children;
+        for &i in was_visible {
+            if let Some(field) = children.get_mut(i) {
+                field.set_visible(true);
+                if widgets_locked {
+                    field.lock_drag();
+                } else {
+                    field.unlock_drag();
+                }
+            }
+        }
+        self.root.mark_dirty();
+    }
+
+    pub fn create_insert_line(&mut self) {
+        self.remove_insert_line();
+        let vertical = self.is_vertical();
+        let thickness = self.panel_thickness() as i32;
+        let (w, h) = if vertical {
+            (thickness, 2)
+        } else {
+            (2, thickness)
+        };
+        let mut line = Field::new(0, 0, w, h);
+        line.set_bg(Some(nstk::Color(0xFF70A0C0)));
+        line.set_layer(99);
+        line.set_draggable(false);
+        self.root.children[self.panel_idx].add_child(line);
+        self.insert_line = true;
+    }
+
+    pub fn move_insert_line(&mut self, strip: i32) {
+        if !self.insert_line {
+            return;
+        }
+        let vertical = self.is_vertical();
+        let children = &mut self.root.children[self.panel_idx].children;
+        if let Some(idx) = children.iter().position(|f| f.layer() == 99) {
+            let line = &mut children[idx];
+            if vertical {
+                line.set_position(0, strip - 1);
+            } else {
+                line.set_position(strip - 1, 0);
+            }
+        }
+    }
+
+    pub fn remove_insert_line(&mut self) {
+        if !self.insert_line {
+            return;
+        }
+        let children = &mut self.root.children[self.panel_idx].children;
+        if let Some(idx) = children.iter().position(|f| f.layer() == 99) {
+            children.remove(idx);
+        }
+        self.insert_line = false;
+        self.root.mark_dirty();
+    }
+}
+```
+
+=== FILE: src/panel/render/compose.rs ===
+```
+//! `Panel::render` — отрисовать панель (root + panel_field + widgets).
+
+use nstk::field::Theme;
+
+use super::super::Panel;
+
+impl Panel {
+    pub fn render(&mut self, theme: &Theme) {
+        self.root.compose(theme);
+        self.root.present();
+        self.root.clear_dirty();
+    }
+}
+```
+
+=== FILE: src/panel/render/dirty.rs ===
+```
+use super::super::Panel;
+
+impl Panel {
+    pub fn is_dirty(&self) -> bool {
+        self.root.is_dirty()
+    }
+}
+```
+
+=== FILE: src/panel/render/invalidate.rs ===
+```
+use nstk::field::Invalidate;
+use super::super::Panel;
+
+impl Panel {
+    pub fn invalidate(&mut self, mode: Invalidate) {
+        self.root.invalidate(mode);
+    }
+}
+```
+
+=== FILE: src/panel/render/mod.rs ===
+```
+//! Рендер панели — через `nstk`.
+
+mod dirty;
+mod invalidate;
+
+pub use dirty::*;
+pub use invalidate::*;
+
+use nstk::field::Theme;
+use super::Panel;
+
+impl Panel {
+    pub fn render(&mut self, theme: &Theme) {
+        self.root.render(theme);
+    }
+}
+```
+
+=== FILE: src/panel/sockets.rs ===
+```
+//! Сокеты виджетов.
+
+use nstk::field::Theme;
+
+use crate::bridge::ipc::UnixStreamClient;
+use crate::widget::WidgetEvent;
+
+use super::Panel;
+
+impl Panel {
+    pub fn set_socket_for(&mut self, id: &str, socket: UnixStreamClient) {
+        if let Some(idx) = self.index_of(id) {
+            self.widgets[idx].set_socket(socket);
+        }
+    }
+
+    pub fn notify_socket_ready(&mut self, id: &str, theme: &Theme) {
+        if let Some(idx) = self.index_of(id) {
+            eprintln!("[panel] notify_socket_ready '{}' idx={}", id, idx);
+            let _ = self.dispatch_to(idx, WidgetEvent::SocketReady, theme);
+        } else {
+            eprintln!("[panel] notify_socket_ready '{}' — no idx", id);
+        }
+    }
+}
+```
+
+=== FILE: src/widget/lua/adapter.rs ===
+```
+//! `impl Widget for LuaWidget`.
+
+use nstk::field::Theme;
+use nstk::{Field, Timer};
+
+use crate::bridge::ipc::UnixStreamClient;
+use crate::widget::{EventResult, Widget, WidgetEvent};
+
+use super::widget::LuaWidget;
+
+impl Widget for LuaWidget {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn render(&mut self, field: &mut Field, _theme: &Theme) {
+        self.render_field(field);
+    }
+
+    fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult {
+        if self.disabled {
+            return EventResult::None;
+        }
+        match ev {
+            WidgetEvent::Click { x, y, button, .. } => {
+                if button == 3 {
+                    self.right_click_lua(field, x, y, 0, 0)
+                } else {
+                    EventResult::None
+                }
+            }
+            WidgetEvent::Release { .. } => EventResult::None,
+            WidgetEvent::Hover { x, y, .. } => self.on_hover_lua(field, x, y),
+            WidgetEvent::HoverLeave => self.on_hover_lua(field, -1, -1),
+            WidgetEvent::Scroll { x, y, dir, .. } => self.on_scroll_lua(field, x, y, dir),
+            WidgetEvent::Key { .. } => EventResult::None,
+            WidgetEvent::SocketReady => {
+                self.on_socket_ready_lua(field);
+                EventResult::Handled
+            }
+            WidgetEvent::Timer => {
+                self.update_lua(field);
+                EventResult::Handled
+            }
+            WidgetEvent::Custom(msg) => self.on_custom_action_lua(field, &msg),
+        }
+    }
+
+    fn refresh_size(
+        &mut self,
+        field: &mut Field,
+        panel_len: i32,
+        thickness: u32,
+        vertical: bool,
+    ) -> bool {
+        self.update_size(field, panel_len, thickness, vertical)
+    }
+
+    fn layer(&self) -> i32 {
+        self.api.get::<i32>("layer").unwrap_or(0)
+    }
+
+    fn take_timer(&mut self) -> Option<Timer> {
+        self.timer.take()
+    }
+
+    fn set_socket(&mut self, socket: UnixStreamClient) {
+        self.socket = Some(socket);
+        self.install_socket();
+    }
+
+    fn set_locked_state(&mut self, panel_locked: bool, widgets_locked: bool) {
+        let _ = self.state.set("panel_locked", panel_locked);
+        let _ = self.state.set("widgets_locked", widgets_locked);
+    }
+}
+```
+
+=== FILE: src/widget/lua/api.rs ===
+```
+//! Глобалы Lua: `now_hm`, `now_hms`, `Color`, `Rect`, `json`, `field`,
+//! `slider`, `eprintln`.
+
+use mlua::{Lua, Table};
+
+use nstk::color::Color;
+
+use super::field_lua::install as install_field;
+use super::json;
+use super::slider_lua;
+
+pub fn install(lua: &Lua, globals: &Table) -> mlua::Result<()> {
+    // now_hm() -> "14:35"
+    globals.set(
+        "now_hm",
+        lua.create_function(|_, ()| {
+            Ok(chrono::Local::now().format("%H:%M").to_string())
+        })?,
+    )?;
+
+    // now_hms() -> "14:35:07"
+    globals.set(
+        "now_hms",
+        lua.create_function(|_, ()| {
+            Ok(chrono::Local::now().format("%H:%M:%S").to_string())
+        })?,
+    )?;
+
+    // Color.rgb(r, g, b) -> u32
+    // Color.rgba(r, g, b, a) -> u32
+    let color_t = lua.create_table()?;
+    color_t.set(
+        "rgb",
+        lua.create_function(|_, (r, g, b): (u8, u8, u8)| {
+            Ok(Color::rgb(r, g, b).0)
+        })?,
+    )?;
+    color_t.set(
+        "rgba",
+        lua.create_function(|_, (r, g, b, a): (u8, u8, u8, u8)| {
+            Ok(Color::rgba(r, g, b, a).0)
+        })?,
+    )?;
+    globals.set("Color", color_t)?;
+
+    // Rect.new(x, y, w, h) -> {x, y, w, h}
+    let rect_t = lua.create_table()?;
+    rect_t.set(
+        "new",
+        lua.create_function(|lua, (x, y, w, h): (i32, i32, i32, i32)| {
+            let t = lua.create_table()?;
+            t.set("x", x)?;
+            t.set("y", y)?;
+            t.set("w", w)?;
+            t.set("h", h)?;
+            Ok(t)
+        })?,
+    )?;
+    globals.set("Rect", rect_t)?;
+
+    // json.decode / json.encode
+    json::install(lua, globals)?;
+
+    // field { ... }
+    install_field(lua, globals)?;
+
+    // slider { ... }
+    slider_lua::install(lua, globals)?;
+
+    // eprintln(...) -> stderr (как Rust eprintln!)
+    globals.set(
+        "eprintln",
+        lua.create_function(|_, args: mlua::Variadic<mlua::Value>| {
+            let mut parts: Vec<String> = Vec::with_capacity(args.len());
+            for v in args {
+                parts.push(value_to_string(&v));
+            }
+            eprintln!("{}", parts.join("\t"));
+            Ok(())
+        })?,
+    )?;
+
+    Ok(())
+}
+
+fn value_to_string(v: &mlua::Value) -> String {
+    match v {
+        mlua::Value::Nil => "nil".to_string(),
+        mlua::Value::Boolean(b) => b.to_string(),
+        mlua::Value::Integer(i) => i.to_string(),
+        mlua::Value::Number(n) => n.to_string(),
+        mlua::Value::String(s) => s.to_string_lossy().to_string(),
+        mlua::Value::Table(_) => "<table>".to_string(),
+        mlua::Value::Function(_) => "<function>".to_string(),
+        _ => "<value>".to_string(),
+    }
+}
+```
+
+=== FILE: src/widget/lua/field_lua.rs ===
+```
+//! `field { ... }` — декларативное описание `Field` из Lua.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use mlua::{Function, Lua, Table};
+
+use nstk::color::Color;
+use nstk::field::{Field, Invalidate, TextAnchor};
+use nstk::x11::X11Backend;
+
+pub fn install(lua: &Lua, globals: &Table) -> mlua::Result<()> {
+    let f = lua.create_function(|_, t: Table| {
+        t.set("__field", true)?;
+        Ok(t)
+    })?;
+    globals.set("field", f)?;
+    Ok(())
+}
+
+fn apply_border_radius(t: &Table, field: &mut Field) {
+    if let Ok(rt) = t.get::<Table>("border_radius") {
+        let tl: i32 = rt.get("tl").unwrap_or(0);
+        let tr: i32 = rt.get("tr").unwrap_or(0);
+        let br: i32 = rt.get("br").unwrap_or(0);
+        let bl: i32 = rt.get("bl").unwrap_or(0);
+        field.set_border_radius_each(tl.max(0), tr.max(0), br.max(0), bl.max(0));
+    } else if let Ok(r) = t.get::<i32>("border_radius") {
+        field.set_border_radius(r);
+    }
+}
+
+pub fn apply_table_to_field(
+    t: &Table,
+    field: &mut Field,
+    lua: &Rc<Lua>,
+    state: &Table,
+    _x11: Option<&Rc<X11Backend>>,
+) {
+    if let Ok(Some(v)) = t.get::<Option<bool>>("visible") {
+        field.set_visible(v);
+    }
+    if let Ok(layer) = t.get::<i32>("layer") {
+        field.set_layer(layer.clamp(0, 255) as u8);
+    }
+    if let Ok(alpha) = t.get::<f32>("alpha") {
+        field.set_alpha(alpha);
+    }
+    if let Ok(Some(iso)) = t.get::<Option<bool>>("alpha_isolate") {
+        field.set_alpha_isolate(iso);
+    }
+    if let Ok(Some(v)) = t.get::<Option<bool>>("clamp_to_screen") {
+        field.set_clamp_to_screen(v);
+    }
+    if let Ok(bg) = t.get::<u32>("bg") {
+        field.set_bg(Some(Color(bg)));
+    } else if t.get::<bool>("bg").is_ok() {
+        field.set_bg(None);
+    }
+    if let Ok(bg) = t.get::<u32>("bg_hover") {
+        field.set_bg_hover(Some(Color(bg)));
+    }
+    if let Ok(bg) = t.get::<u32>("bg_pressed") {
+        field.set_bg_pressed(Some(Color(bg)));
+    }
+    if let Ok(border) = t.get::<u32>("border") {
+        field.set_border(Some(Color(border)));
+    }
+    if let Ok(bw) = t.get::<i32>("border_width") {
+        field.set_border_width(bw);
+    }
+    apply_border_radius(t, field);
+    if let Ok(bh) = t.get::<u32>("border_hover") {
+        field.set_border_hover(Some(Color(bh)));
+    }
+    if let Ok(bp) = t.get::<u32>("border_pressed") {
+        field.set_border_pressed(Some(Color(bp)));
+    }
+    if let Ok(text) = t.get::<String>("text") {
+        field.set_text(text);
+    } else if t.get::<bool>("text").is_ok() {
+        field.clear_text();
+    }
+    if let Ok(size) = t.get::<f32>("text_size") {
+        field.set_text_size(size);
+    }
+    if let Ok(color) = t.get::<u32>("text_color") {
+        field.set_text_color(Color(color));
+    }
+    if let Ok(anchor) = t.get::<String>("text_anchor") {
+        let a = match anchor.as_str() {
+            "topleft" => TextAnchor::TopLeft { padding: 4 },
+            "centertop" => TextAnchor::CenterTop { padding: 4 },
+            "centerbottom" => TextAnchor::CenterBottom { padding: 4 },
+            "center" => TextAnchor::Center { padding: 4 },
+            _ => TextAnchor::TopLeft { padding: 4 },
+        };
+        field.set_text_anchor(a);
+    }
+    if let Ok(fit) = t.get::<bool>("text_fit") {
+        if fit {
+            let pad: i32 = t.get("text_fit_padding").unwrap_or(2);
+            field.set_text_fit(pad);
+        }
+    }
+    if let Ok(one_line) = t.get::<bool>("text_one_line") {
+        field.set_text_one_line(one_line);
+    }
+    if let Ok(img_t) = t.get::<Table>("image") {
+        let iw: i32 = img_t.get("w").unwrap_or(0);
+        let ih: i32 = img_t.get("h").unwrap_or(0);
+        if iw > 0 && ih > 0 {
+            if let Ok(pixels_t) = img_t.get::<Table>("pixels") {
+                let pixels: Vec<u32> = pixels_t
+                    .sequence_values::<u32>()
+                    .flatten()
+                    .collect();
+                if pixels.len() >= (iw * ih) as usize {
+                    field.set_image(iw, ih, pixels);
+                }
+            }
+        }
+    }
+    if let Ok(f) = t.get::<Function>("on_click") {
+        let f = Rc::new(RefCell::new(f));
+        let state = state.clone();
+        let lua = Rc::clone(lua);
+        field.set_on_click(move |_field, x, y, button| {
+            let _ = lua;
+            let _ = f.borrow().call::<()>((&state, x, y, button));
+        });
+    }
+    if let Ok(x) = t.get::<i32>("x") {
+        if let Ok(y) = t.get::<i32>("y") {
+            field.set_position(x, y);
+        }
+    }
+    if let Ok(w) = t.get::<i32>("w") {
+        if let Ok(h) = t.get::<i32>("h") {
+            field.set_size(w, h);
+        }
+    }
+    if let Ok(children_t) = t.get::<Table>("children") {
+        apply_children(children_t, field, lua, state);
+    }
+}
+
+fn apply_children(children_t: Table, field: &mut Field, lua: &Rc<Lua>, state: &Table) {
+    let n = children_t.raw_len();
+    let existing = field.child_count();
+
+    let common = n.min(existing);
+    for i in 0..common {
+        let child_t: Table = match children_t.get(i + 1) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if let Some(child) = field.child_mut(i) {
+            apply_table_to_field(&child_t, child, lua, state, None);
+        }
+    }
+
+    if n > existing {
+        for i in existing..n {
+            let child_t: Table = match children_t.get(i + 1) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let mut child = Field::new(0, 0, 1, 1);
+            apply_table_to_field(&child_t, &mut child, lua, state, None);
+            field.add_child(child);
+        }
+        field.invalidate(Invalidate::Recursive);
+    }
+
+    if n < existing {
+        for _ in n..existing {
+            field.remove_child(n);
+        }
+        field.invalidate(Invalidate::Recursive);
+    }
+}
+
+```
+
+=== FILE: src/widget/lua/helpers.rs ===
+```
+//! Общие утилиты Lua-слоя.
+
+use mlua::Value;
+
+use crate::widget::Action;
+
+/// Lua-таблица `{type="log"|"run"|"custom", ...}` → `Action`.
+pub fn lua_value_to_action(v: &Value) -> Action {
+    let t = match v {
+        Value::Table(t) => t,
+        _ => return Action::None,
+    };
+    let kind: String = t.get("type").unwrap_or_default();
+    match kind.as_str() {
+        "log" => Action::Log(t.get::<String>("msg").unwrap_or_default()),
+        "run" => Action::RunCommand(t.get::<String>("cmd").unwrap_or_default()),
+        "custom" => Action::Custom(t.get::<String>("msg").unwrap_or_default()),
+        _ => Action::None,
+    }
+}
+```
+
+=== FILE: src/widget/lua/image.rs ===
+```
+//! `img:load(path, size)` — загрузка PNG с ресайзом.
+//!
+//! Тонкая обёртка над `nstk::img::ImageLoader`: декод/ресайз/кеш — в `nstk`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use mlua::{UserData, UserDataMethods, Value};
+
+use nstk::img::{Filter, ImageLoader};
+
+pub struct LuaImage {
+    pub loader: Arc<ImageLoader>,
+}
+
+impl UserData for LuaImage {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // img:load(path, size[, filter]) -> Lua-таблица ARGB u32 | nil
+        methods.add_method(
+            "load",
+            |lua, this, (path, size, filter): (String, u32, Option<String>)| {
+                let path = Path::new(&path);
+                let filter = filter
+                    .as_deref()
+                    .map(Filter::from_str)
+                    .unwrap_or(Filter::Bilinear);
+
+                match this.loader.load(path, size, filter) {
+                    Some(pixels) => {
+                        let t = lua.create_table()?;
+                        for (i, &px) in pixels.iter().enumerate() {
+                            t.set(i + 1, px)?;
+                        }
+                        Ok(Value::Table(t))
+                    }
+                    None => Ok(Value::Nil),
+                }
+            },
+        );
+    }
+}
+```
+
+=== FILE: src/widget/lua/json.rs ===
+```
+//! `json.decode` / `json.encode` — JSON ↔ Lua.
+//!
+//! Одна ответственность: `serde_json::Value` ↔ `mlua::Value`.
+//!
+//! ## Что делает
+//!
+//! - `json.decode(str)` — JSON-строка → Lua-таблица/значение.
+//! - `json.encode(value)` — Lua-таблица/значение → JSON-строка.
+//!
+//! ## Как используется
+//!
+//! В Lua:
+//! ```lua
+//! local data = json.decode(frame)
+//! if data.type == "groups" then
+//!     state.groups = data.data
+//! end
+//! local msg = json.encode({ type = "toggle", id = 12345 })
+//! socket:write(string.pack(">I4", #msg) .. msg)
+//! ```
+//!
+//! ## Чего здесь НЕТ
+//!
+//! - фрейминга (это `bridge/ipc/frame.rs`);
+//! - знания о том, что внутри payload (это виджет).
+
+use mlua::{Lua, LuaString, Table, Value};
+
+pub fn install(lua: &Lua, globals: &Table) -> mlua::Result<()> {
+    let json_t = lua.create_table()?;
+
+    json_t.set(
+        "decode",
+        lua.create_function(|lua, s: LuaString| {
+            let val: serde_json::Value =
+                serde_json::from_slice(&s.as_bytes()).map_err(mlua::Error::external)?;
+            json_to_lua(lua, &val)
+        })?,
+    )?;
+
+    json_t.set(
+        "encode",
+        lua.create_function(|_, val: Value| {
+            let json_val = lua_to_json(&val);
+            serde_json::to_string(&json_val).map_err(mlua::Error::external)
+        })?,
+    )?;
+
+    globals.set("json", json_t)?;
+    Ok(())
+}
+
+fn json_to_lua(lua: &Lua, val: &serde_json::Value) -> mlua::Result<Value> {
+    Ok(match val {
+        serde_json::Value::Null => Value::Nil,
+        serde_json::Value::Bool(b) => Value::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Integer(i)
+            } else if let Some(f) = n.as_f64() {
+                Value::Number(f)
+            } else {
+                Value::Nil
+            }
+        }
+        serde_json::Value::String(s) => Value::String(lua.create_string(s)?),
+        serde_json::Value::Array(arr) => {
+            let t = lua.create_table()?;
+            for (i, v) in arr.iter().enumerate() {
+                t.set(i + 1, json_to_lua(lua, v)?)?;
+            }
+            Value::Table(t)
+        }
+        serde_json::Value::Object(obj) => {
+            let t = lua.create_table()?;
+            for (k, v) in obj {
+                t.set(k.clone(), json_to_lua(lua, v)?)?;
+            }
+            Value::Table(t)
+        }
+    })
+}
+
+fn lua_to_json(val: &Value) -> serde_json::Value {
+    match val {
+        Value::Nil => serde_json::Value::Null,
+        Value::Boolean(b) => serde_json::Value::Bool(*b),
+        Value::Integer(i) => serde_json::Value::Number((*i).into()),
+        Value::Number(n) => serde_json::Number::from_f64(*n)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::String(s) => serde_json::Value::String(s.to_string_lossy().to_string()),
+        Value::Table(t) => {
+            let len = t.raw_len();
+            let is_array = len > 0
+                && t.clone()
+                    .pairs::<Value, Value>()
+                    .filter_map(|p| p.ok())
+                    .all(|(k, _)| matches!(k, Value::Integer(_)));
+            if is_array {
+                let mut arr = Vec::new();
+                for v in t.clone().sequence_values::<Value>().flatten() {
+                    arr.push(lua_to_json(&v));
+                }
+                serde_json::Value::Array(arr)
+            } else {
+                let mut obj = serde_json::Map::new();
+                for pair in t.clone().pairs::<String, Value>() {
+                    if let Ok((k, v)) = pair {
+                        obj.insert(k, lua_to_json(&v));
+                    }
+                }
+                serde_json::Value::Object(obj)
+            }
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+```
+
+=== FILE: src/widget/lua/mod.rs ===
+```
+//! Lua-виджеты.
+
+pub mod api;
+pub mod field_lua;
+pub mod image;
+pub mod json;
+pub mod size;
+pub mod slider_lua;
+pub mod socket;
+pub mod widget;
+
+pub use widget::LuaWidget;
+```
+
+=== FILE: src/widget/lua/size.rs ===
+```
+//! `size:set_length(n)` — изменить длину виджета вдоль панели.
+//!
+//! Одна ответственность: `LuaSize` — `UserData`-обёртка, через
+//! которую Lua-виджет сообщает панели, что его длина вдоль главной
+//! оси теперь `n` пикселей.
+//!
+//! ## Что делает
+//!
+//! - `size:set_length(n)` — записать `n` в `length`, поставить
+//!   `relayout_dirty = true`. Панель при следующем `refresh_sizes`
+//!   пересчитает размер `Field` и сделает `reflow`.
+//!
+//! ## Как используется
+//!
+//! В Lua:
+//! ```lua
+//! M.on_socket_ready = function(state)
+//!     local len = #state.items * (ICON_SIZE + ICON_GAP)
+//!     size:set_length(len)
+//! end
+//! ```
+//!
+//! ## Чего здесь НЕТ
+//!
+//! - пересчёта `positions` (это `panel/layout.rs::reflow`);
+//! - рендера (это `panel/render.rs`).
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use mlua::{UserData, UserDataMethods};
+
+pub struct LuaSize {
+    /// Длина вдоль главной оси. `None` — не задана (размер по
+    /// `size_mode`/`ratio`).
+    pub length: Rc<Cell<Option<u32>>>,
+    /// Флаг «layout грязный» (нужен `reflow` в `Panel::refresh_sizes`).
+    pub dirty: Arc<AtomicBool>,
+    /// id виджета (для отладки).
+    pub widget_id: String,
+}
+
+impl UserData for LuaSize {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("set_length", |_, this, n: u32| {
+            this.length.set(Some(n));
+            this.dirty.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+    }
+}
+```
+
+=== FILE: src/widget/lua/slider_lua.rs ===
+```
+//! `slider { ... }` — декларативный слайдер из Lua.
+//!
+//! Возвращает таблицу-описание. В отличие от `field {}`, это не
+//! `Field`-дерево, а отдельный элемент: `LuaWidget::render_field`
+//! увидит `__slider = true` и создаст/обновит `nstk::slider::Slider`
+//! как дочерний `Field` (через `Slider::into_field()`).
+//!
+//! В Lua:
+//! ```lua
+//! return slider {
+//!     x = 0, y = 0, w = 28, h = 120,
+//!     min = 0, max = 100, value = state.volume, step = 5,
+//!     orientation = "vertical",   -- "vertical" | "horizontal"
+//!     fill = Color.rgb(0x80, 0x80, 0x80),
+//!     on_change = function(v) state.volume = v; return true end,
+//!     on_release = function(v) eprintln("applied", v); return true end,
+//! }
+//! ```
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use mlua::{Function, Lua, Table};
+
+use nstk::color::Color;
+use nstk::slider::{Orientation, Slider, SliderStyle};
+
+pub fn install(lua: &Lua, globals: &Table) -> mlua::Result<()> {
+    let f = lua.create_function(|_, t: Table| {
+        t.set("__slider", true)?;
+        Ok(t)
+    })?;
+    globals.set("slider", f)?;
+    Ok(())
+}
+
+/// Собрать `nstk::slider::Slider` из Lua-таблицы.
+///
+/// Колбэки `on_change`/`on_release` вызываются из Rust-слайдера;
+/// они замыкают `Rc<Lua>` + `state`, чтобы писать в состояние виджета.
+pub fn build_slider(
+    t: &Table,
+    lua: &Rc<Lua>,
+    state: &Table,
+) -> Option<Slider> {
+    let x: i32 = t.get("x").unwrap_or(0);
+    let y: i32 = t.get("y").unwrap_or(0);
+    let w: i32 = t.get("w").unwrap_or(28);
+    let h: i32 = t.get("h").unwrap_or(120);
+    let min: f64 = t.get("min").unwrap_or(0.0);
+    let max: f64 = t.get("max").unwrap_or(100.0);
+    let value: f64 = t.get("value").unwrap_or(min);
+    let step: f64 = t.get("step").unwrap_or(1.0);
+    let orient_s: String = t
+        .get("orientation")
+        .unwrap_or_else(|_| "vertical".into());
+    let orientation = if orient_s == "horizontal" {
+        Orientation::Horizontal
+    } else {
+        Orientation::Vertical
+    };
+
+    let fill: Color = match t.get::<u32>("fill") {
+        Ok(c) => Color(c),
+        Err(_) => Color::rgb(0x80, 0x80, 0x80),
+    };
+
+    let mut slider = Slider::new(
+        x, y, w, h, min, max, value, step, orientation,
+        SliderStyle { fill, ..Default::default() },
+    );
+
+    if let Ok(cb) = t.get::<Function>("on_change") {
+        let cb = Rc::new(RefCell::new(cb));
+        let st = state.clone();
+        let lua = Rc::clone(lua);
+        slider.set_on_change(move |v| {
+            let _ = lua;
+            let _ = cb.borrow().call::<()>((&st, v));
+        });
+    }
+
+    if let Ok(cb) = t.get::<Function>("on_release") {
+        let cb = Rc::new(RefCell::new(cb));
+        let st = state.clone();
+        let lua = Rc::clone(lua);
+        slider.set_on_release(move |v| {
+            let _ = lua;
+            let _ = cb.borrow().call::<()>((&st, v));
+        });
+    }
+
+    Some(slider)
+}
+```
+
+=== FILE: src/widget/lua/socket.rs ===
+```
+//! `socket:read` / `socket:write` — обмен с nsbridge.
+//!
+//! Одна ответственность: `LuaSocket` — `UserData`-обёртка над
+//! `UnixStreamClient` + `frame::parse_frames`. Читает фреймы из
+//! сокета, отдаёт payload'ы в Lua; пишет байты в сокет.
+//!
+//! ## Что делает
+//!
+//! - `socket:read()` → Lua-таблица строк (payload фреймов).
+//!   Формат фрейма: 4 байта длины (BE) + payload. `LuaSocket` держит
+//!   `pending: Vec<u8>` — неразобранный хвост между вызовами.
+//! - `socket:write(bytes)` — отправить байты в сокет. Обычно:
+//!   `socket:write(string.pack(">I4", #msg) .. msg)`.
+//!
+//! ## Как используется
+//!
+//! В Lua:
+//! ```lua
+//! M.on_socket_ready = function(state)
+//!     local frames = socket:read()
+//!     for _, frame in ipairs(frames) do
+//!         local data = json.decode(frame)
+//!         -- ...
+//!     end
+//! end
+//! ```
+//!
+//! ## Чего здесь НЕТ
+//!
+//! - транспорта (это `bridge/ipc/socket.rs`);
+//! - фрейминга (это `bridge/ipc/frame.rs`);
+//! - знания о том, что внутри payload (это виджет).
+
+use mlua::{LuaString, UserData, UserDataMethods};
+
+use crate::bridge::ipc::{frame, UnixStreamClient};
+
+pub struct LuaSocket {
+    /// Клон сокета (чтобы не отбирать fd у основного `sockets` в
+    /// `app/loop.rs`). `try_clone` делается в `LuaWidget::install_socket`.
+    pub client: UnixStreamClient,
+    /// Неразобранный хвост фреймов. Живёт между вызовами `read`.
+    pub pending: Vec<u8>,
+}
+
+impl UserData for LuaSocket {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // socket:read() -> { "payload1", "payload2", ... }
+        methods.add_method_mut("read", |lua, this, ()| {
+            // 1. Вычитать всё доступное из сокета в pending.
+            let mut temp = [0u8; 4096];
+            loop {
+                match this.client.read_into(&mut temp) {
+                    Ok(0) => break, // EOF — дальше read смысла нет
+                    Ok(n) => this.pending.extend_from_slice(&temp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+
+            // 2. Разрезать pending на готовые фреймы.
+            let frames = frame::parse_frames(&mut this.pending).unwrap_or_default();
+
+            // 3. Отдать payload'ы в Lua как массив строк.
+            let t = lua.create_table()?;
+            for (i, payload) in frames.into_iter().enumerate() {
+                let s = String::from_utf8_lossy(&payload).to_string();
+                t.set(i + 1, s)?;
+            }
+            Ok(t)
+        });
+
+        // socket:write(bytes) — отправить байты как есть.
+        // Фрейминг — на Lua-стороне: `string.pack(">I4", #msg) .. msg`.
+        methods.add_method_mut("write", |_, this, data: LuaString| {
+            let bytes = data.as_bytes();
+            this.client.write_all(&bytes).map_err(mlua::Error::external)?;
+            Ok(())
+        });
+    }
+}
+```
+
+=== FILE: src/widget/lua/widget/adapter.rs ===
+```
+//! `impl Widget for LuaWidget`.
+
+use nstk::field::Theme;
+use nstk::{Field, Timer};
+
+use crate::bridge::ipc::UnixStreamClient;
+use crate::panel::PanelPosition;
+use crate::widget::{EventResult, Widget, WidgetEvent};
+
+use super::LuaWidget;
+
+impl Widget for LuaWidget {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn render(&mut self, field: &mut Field, _theme: &Theme) {
+        self.render_field(field);
+    }
+
+    fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult {
+        if self.disabled {
+            eprintln!("[click-dbg] widget '{}' is DISABLED", self.id);
+            return EventResult::None;
+        }
+        match ev {
+            WidgetEvent::Click { x, y, button, root_x, root_y } => {
+                eprintln!(
+                    "[click-dbg] '{}' Click: local=({},{}) root=({},{}) btn={} | field=({},{},{}x{}) children={}",
+                    self.id, x, y, root_x, root_y, button,
+                    field.x, field.y, field.w, field.h, field.children.len()
+                );
+
+                if button == 3 {
+                    return self.right_click_lua(field, x, y, root_x, root_y);
+                }
+
+                if button == 1 {
+                    for (i, ch) in field.children.iter().enumerate() {
+                        let has_cb = ch.callbacks.as_ref().map(|c| c.on_click.is_some()).unwrap_or(false);
+                        let lx = x - ch.x;
+                        let ly = y - ch.y;
+                        let inside = lx >= 0 && lx < ch.w && ly >= 0 && ly < ch.h;
+                        eprintln!(
+                            "[click-dbg]   child[{}]: rect=({},{},{}x{}) rel=({},{}) inside={} vis={} layer={} has_on_click={}",
+                            i, ch.x, ch.y, ch.w, ch.h, lx, ly, inside, ch.visible, ch.layer, has_cb
+                        );
+                    }
+
+                    let hit = field.handle_click(x, y, button);
+                    eprintln!("[click-dbg] '{}' field.handle_click -> {}", self.id, hit);
+                    if hit {
+                        return EventResult::Handled;
+                    }
+                }
+
+                EventResult::None
+            }
+            WidgetEvent::Release { x, y, button, .. } => {
+                eprintln!("[click-dbg] '{}' Release: local=({},{}) btn={}", self.id, x, y, button);
+                EventResult::None
+            }
+            WidgetEvent::Hover { x, y, .. } => self.on_hover_lua(field, x, y),
+            WidgetEvent::HoverLeave => self.on_hover_lua(field, -1, -1),
+            WidgetEvent::Scroll { x, y, dir, .. } => self.on_scroll_lua(field, x, y, dir),
+            WidgetEvent::Key { .. } => EventResult::None,
+            WidgetEvent::SocketReady => {
+                self.on_socket_ready_lua(field);
+                EventResult::Handled
+            }
+            WidgetEvent::Timer => {
+                self.update_lua(field);
+                EventResult::Handled
+            }
+            WidgetEvent::Custom(msg) => self.on_custom_action_lua(field, &msg),
+        }
+    }
+
+    fn refresh_size(
+        &mut self,
+        field: &mut Field,
+        panel_len: i32,
+        thickness: u32,
+        vertical: bool,
+    ) -> bool {
+        self.update_size(field, panel_len, thickness, vertical)
+    }
+
+    fn layer(&self) -> i32 {
+        self.api.get::<i32>("layer").unwrap_or(0)
+    }
+
+    fn take_timer(&mut self) -> Option<Timer> {
+        self.timer.take()
+    }
+
+    fn set_socket(&mut self, socket: UnixStreamClient) {
+        self.socket = Some(socket);
+        self.install_socket();
+    }
+
+    fn set_locked_state(&mut self, panel_locked: bool, widgets_locked: bool) {
+        let _ = self.state.set("panel_locked", panel_locked);
+        let _ = self.state.set("widgets_locked", widgets_locked);
+    }
+
+    fn set_panel_position(&mut self, pos: PanelPosition, _field: &mut Field, _theme: &Theme) {
+        self.panel_position = pos;
+        let pos_str = match pos {
+            PanelPosition::Top => "top",
+            PanelPosition::Bottom => "bottom",
+            PanelPosition::Left => "left",
+            PanelPosition::Right => "right",
+        };
+        let _ = self.state.set("panel_position", pos_str);
+    }
+}
+
+```
+
+=== FILE: src/widget/lua/widget/events.rs ===
+```
+//! События: `on_hover`, `on_scroll`, `on_custom_action`.
+
+use mlua::{Function, Value};
+
+use nstk::Field;
+
+use crate::widget::EventResult;
+
+use super::LuaWidget;
+
+impl LuaWidget {
+    pub(super) fn on_hover_lua(
+        &mut self,
+        field: &mut Field,
+        x: i32,
+        y: i32,
+    ) -> EventResult {
+        self.install_size();
+        self.install_socket();
+        let f = match self.api.get::<Function>("on_hover") {
+            Ok(f) => f,
+            Err(_) => return EventResult::None,
+        };
+        match f.call::<Value>((&self.state, x, y)) {
+            Ok(v) => {
+                self.mark_ok();
+                if v.as_boolean().unwrap_or(false) {
+                    self.render_field(field);
+                    EventResult::Handled
+                } else {
+                    EventResult::None
+                }
+            }
+            Err(e) => {
+                eprintln!("[lua] on_hover error: {e}");
+                self.mark_error();
+                EventResult::None
+            }
+        }
+    }
+
+    pub(super) fn on_scroll_lua(
+        &mut self,
+        field: &mut Field,
+        x: i32,
+        y: i32,
+        dir: i32,
+    ) -> EventResult {
+        self.install_size();
+        self.install_socket();
+        let f = match self.api.get::<Function>("on_scroll") {
+            Ok(f) => f,
+            Err(_) => return EventResult::None,
+        };
+        match f.call::<Value>((&self.state, x, y, dir)) {
+            Ok(v) => {
+                self.mark_ok();
+                if v.as_boolean().unwrap_or(false) {
+                    self.render_field(field);
+                    EventResult::Handled
+                } else {
+                    EventResult::None
+                }
+            }
+            Err(e) => {
+                eprintln!("[lua] on_scroll error: {e}");
+                self.mark_error();
+                EventResult::None
+            }
+        }
+    }
+
+    pub(super) fn on_custom_action_lua(
+        &mut self,
+        field: &mut Field,
+        msg: &str,
+    ) -> EventResult {
+        self.install_size();
+        self.install_socket();
+        let f = match self.api.get::<Function>("on_custom_action") {
+            Ok(f) => f,
+            Err(_) => return EventResult::None,
+        };
+        match f.call::<Value>((&self.state, msg)) {
+            Ok(v) => {
+                self.mark_ok();
+                if v.as_boolean().unwrap_or(false) {
+                    self.render_field(field);
+                    EventResult::Handled
+                } else {
+                    EventResult::None
+                }
+            }
+            Err(e) => {
+                eprintln!("[lua] on_custom_action error: {e}");
+                self.mark_error();
+                EventResult::None
+            }
+        }
+    }
+}
+```
+
+=== FILE: src/widget/lua/widget/mod.rs ===
+```
+//! `LuaWidget`: модель Lua-виджета.
+
+pub mod adapter;
+pub mod events;
+pub mod popup;
+pub mod render;
+pub mod size;
+pub mod socket;
+pub mod timer;
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use mlua::{Lua, Table};
+
+use nstk::field::Theme;
+use nstk::img::ImageLoader;
+use nstk::x11::X11Backend;
+use nstk::Timer;
+
+use crate::app::runtime::MenuAction;
+use crate::bridge::ipc::UnixStreamClient;
+use crate::panel::PanelPosition;
+
+use super::api;
+use super::field_lua::install as install_field;
+use super::image::LuaImage;
+
+pub struct LuaWidget {
+    pub id: String,
+    pub lua: Rc<Lua>,
+    pub api: Table,
+    pub state: Table,
+    pub socket: Option<UnixStreamClient>,
+    pub length: Rc<Cell<Option<u32>>>,
+    pub relayout_dirty: Arc<AtomicBool>,
+    pub tooltip_enabled: bool,
+    pub errors: u32,
+    pub disabled: bool,
+    pub timer: Option<Timer>,
+    pub x11: Rc<X11Backend>,
+    pub panel_position: PanelPosition,
+    pub menu_action: Rc<RefCell<MenuAction>>,
+    /// Общий загрузчик иконок (`nstk::img::global()`).
+    pub image_loader: Arc<ImageLoader>,
+}
+
+impl LuaWidget {
+    pub fn load(
+        id: String,
+        path: &Path,
+        tooltip_enabled: bool,
+        _theme: &Theme,
+        x11: Rc<X11Backend>,
+        panel_position: PanelPosition,
+        menu_action: Rc<RefCell<MenuAction>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let lua = Rc::new(Lua::new());
+        let globals = lua.globals();
+
+        api::install(&lua, &globals)?;
+        install_field(&lua, &globals)?;
+
+        let image_loader = nstk::img::global();
+        let _ = globals.set(
+            "img",
+            LuaImage {
+                loader: Arc::clone(&image_loader),
+            },
+        );
+
+        let chunk = lua.load(path).into_function()?;
+        let api: Table = chunk.call(())?;
+        let state = lua.create_table()?;
+
+        let pos_str = match panel_position {
+            PanelPosition::Top => "top",
+            PanelPosition::Bottom => "bottom",
+            PanelPosition::Left => "left",
+            PanelPosition::Right => "right",
+        };
+        state.set("panel_position", pos_str)?;
+
+        let mut widget = Self {
+            id,
+            lua,
+            api,
+            state,
+            socket: None,
+            length: Rc::new(Cell::new(None)),
+            relayout_dirty: Arc::new(AtomicBool::new(false)),
+            tooltip_enabled,
+            errors: 0,
+            disabled: false,
+            timer: None,
+            x11,
+            panel_position,
+            menu_action,
+            image_loader,
+        };
+        widget.sync_length_from_api();
+        widget.setup_timer();
+        Ok(widget)
+    }
+
+    pub(crate) fn mark_error(&mut self) {
+        self.errors += 1;
+        if self.errors >= 3 && !self.disabled {
+            self.disabled = true;
+            self.socket = None;
+            eprintln!(
+                "[lua] widget '{}' disabled after {} errors",
+                self.id, self.errors
+            );
+        }
+    }
+
+    pub(crate) fn mark_ok(&mut self) {
+        self.errors = 0;
+    }
+}
+```
+
+=== FILE: src/widget/lua/widget/popup.rs ===
+```
+//! `right_click_lua` — ПКМ по виджету (и ЛКМ, если виджет шлёт popup).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use mlua::{Function, Table, Value};
+
+use nstk::field::{apply_alpha, Invalidate};
+use nstk::popup_menu::{PopupMenu, PopupMenuItem, PopupStyle};
+use nstk::slider::{Orientation, Slider, SliderStyle};
+use nstk::x11::window::WindowType;
+use nstk::{Color, Field, Rect};
+
+use crate::panel::PanelPosition;
+use crate::widget::EventResult;
+
+use super::LuaWidget;
+
+fn corner_radii(position: PanelPosition, round: i32) -> (i32, i32, i32, i32) {
+    match position {
+        PanelPosition::Top => (0, 0, round, round),
+        PanelPosition::Bottom => (round, round, 0, 0),
+        PanelPosition::Right => (round, 0, 0, round),
+        PanelPosition::Left => (0, round, round, 0),
+    }
+}
+
+fn read_radius(
+    t: &Table,
+    key: &str,
+    default: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    if let Ok(rt) = t.get::<Table>(key) {
+        let tl: i32 = rt.get("tl").unwrap_or(0);
+        let tr: i32 = rt.get("tr").unwrap_or(0);
+        let br: i32 = rt.get("br").unwrap_or(0);
+        let bl: i32 = rt.get("bl").unwrap_or(0);
+        (tl.max(0), tr.max(0), br.max(0), bl.max(0))
+    } else {
+        default
+    }
+}
+
+fn add_slider_to_popup(popup: &mut Field, t: &Table) {
+    let x: i32 = t.get("x").unwrap_or(10);
+    let y: i32 = t.get("y").unwrap_or(10);
+    let w: i32 = t.get("w").unwrap_or(220);
+    let h: i32 = t.get("h").unwrap_or(40);
+    let min: f64 = t.get("min").unwrap_or(0.0);
+    let max: f64 = t.get("max").unwrap_or(100.0);
+    let value: f64 = t.get("value").unwrap_or(min);
+    let step: f64 = t.get("step").unwrap_or(1.0);
+    let orient_s: String = t
+        .get("orientation")
+        .unwrap_or_else(|_| "horizontal".into());
+    let orientation = if orient_s == "vertical" {
+        Orientation::Vertical
+    } else {
+        Orientation::Horizontal
+    };
+    let fill: Color = match t.get::<u32>("fill") {
+        Ok(c) => Color(c),
+        Err(_) => Color::rgb(0x80, 0x80, 0x80),
+    };
+
+    let mut slider = Slider::new(
+        x, y, w, h, min, max, value, step, orientation,
+        SliderStyle { fill, ..Default::default() },
+    );
+
+    if let Ok(f) = t.get::<Function>("on_change") {
+        let f = Rc::new(RefCell::new(f));
+        slider.set_on_change(move |v| {
+            if let Err(e) = f.borrow().call::<()>(v) {
+                eprintln!("[lua] slider on_change error: {e}");
+            }
+        });
+    }
+
+    if let Ok(f) = t.get::<Function>("on_release") {
+        let f = Rc::new(RefCell::new(f));
+        slider.set_on_release(move |v| {
+            if let Err(e) = f.borrow().call::<()>(v) {
+                eprintln!("[lua] slider on_release error: {e}");
+            }
+        });
+    }
+
+    popup.add_child(slider.into_field());
+}
+
+fn send_close_frame(client: &mut crate::bridge::ipc::UnixStreamClient, id: u32) {
+    let msg = format!(r#"{{"type":"close","id":{}}}"#, id);
+    let mut frame = Vec::with_capacity(4 + msg.len());
+    frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+    frame.extend_from_slice(msg.as_bytes());
+    if let Err(e) = client.write_all(&frame) {
+        eprintln!("[lua] close id={} write failed: {e}", id);
+    }
+}
+
+impl LuaWidget {
+    pub(super) fn right_click_lua(
+        &mut self,
+        _field: &mut Field,
+        _x: i32,
+        _y: i32,
+        root_x: i32,
+        root_y: i32,
+    ) -> EventResult {
+        self.install_size();
+        self.install_socket();
+
+        let f = match self.api.get::<Function>("right_click") {
+            Ok(f) => f,
+            Err(_) => return EventResult::None,
+        };
+        let v = match f.call::<Value>((&self.state, _x, _y)) {
+            Ok(v) => {
+                self.mark_ok();
+                v
+            }
+            Err(e) => {
+                eprintln!("[lua] right_click error: {e}");
+                self.mark_error();
+                return EventResult::None;
+            }
+        };
+
+        let t = match v {
+            Value::Table(t) => t,
+            _ => return EventResult::None,
+        };
+
+        let window_type: String = t.get("window_type").unwrap_or_default();
+
+        // ---- Сырой Field-попап (со слайдером и т.п.) ----
+        if window_type == "popup" {
+            let w: u16 = t.get("w").unwrap_or(240);
+            let h: u16 = t.get("h").unwrap_or(120);
+
+            let mut popup = match Field::window_with_type(
+                Rc::clone(&self.x11),
+                WindowType::PopupMenu,
+                false,
+                root_x,
+                root_y,
+                w,
+                h,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[lua] popup window create error: {e}");
+                    return EventResult::None;
+                }
+            };
+
+            let (sw, sh) = self.x11.screen_size();
+            let screen_rect = Rect::new(0, 0, sw as i32, sh as i32);
+            popup.set_clamp_to_screen(true);
+            popup.set_bounds(Some(screen_rect));
+
+            if let Err(e) = popup.apply_geometry() {
+                eprintln!("[lua] popup apply_geometry error: {e}");
+            }
+
+            popup.set_on_draw(|buf, area, _theme, alpha| {
+                buf.fill_rounded_rect(
+                    area,
+                    (6, 6, 6, 6),
+                    apply_alpha(Color::rgb(0x22, 0x22, 0x30), alpha),
+                );
+                buf.draw_rounded_border(
+                    area,
+                    (6, 6, 6, 6),
+                    1,
+                    apply_alpha(Color::rgb(0x60, 0x60, 0x80), alpha),
+                );
+            });
+
+            if let Ok(children_t) = t.get::<Table>("children") {
+                for pair in children_t.sequence_values::<Table>() {
+                    let child_t = match pair {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                    let is_slider = child_t.get::<bool>("__slider").unwrap_or(false);
+                    if is_slider {
+                        add_slider_to_popup(&mut popup, &child_t);
+                    }
+                }
+            }
+
+            popup.layout(Rect::new(0, 0, popup.w, popup.h));
+            popup.invalidate(Invalidate::Recursive);
+            popup.set_grab_pointer(true);
+
+            if let Some(id) = popup.window_id() {
+                let _ = self.x11.grab_pointer(id);
+            }
+
+            if let Err(e) = popup.show() {
+                eprintln!("[lua] popup show error: {e}");
+                return EventResult::None;
+            }
+
+            return EventResult::OpenPopup(popup);
+        }
+
+        // ---- Готовый PopupMenu (список пунктов) ----
+        if window_type != "popup_menu" {
+            return EventResult::None;
+        }
+
+        let items_t: Table = match t.get("items") {
+            Ok(it) => it,
+            Err(_) => {
+                eprintln!("[lua] popup_menu: no 'items' in table");
+                return EventResult::None;
+            }
+        };
+
+        let socket_for_close = self.socket.as_ref().and_then(|s| s.try_clone().ok());
+        let socket_for_close: Option<Rc<RefCell<crate::bridge::ipc::UnixStreamClient>>> =
+            socket_for_close.map(|s| Rc::new(RefCell::new(s)));
+
+        let mut menu_items: Vec<PopupMenuItem> = Vec::new();
+        for pair in items_t.sequence_values::<Table>() {
+            let item_t = match pair {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let label: String = item_t.get("label").unwrap_or_default();
+            let action: String = item_t.get("action").unwrap_or_default();
+            if action == "separator" {
+                menu_items.push(PopupMenuItem::separator());
+            } else {
+                let ma = Rc::clone(&self.menu_action);
+                let act = action.clone();
+                let sock = socket_for_close.as_ref().map(Rc::clone);
+
+                menu_items.push(PopupMenuItem::new(label, move || {
+                    if let Some(json_ids) = act.strip_prefix("close_group:") {
+                        match serde_json::from_str::<Vec<u32>>(json_ids) {
+                            Ok(ids) => {
+                                if let Some(sock) = sock.as_ref() {
+                                    if let Ok(mut client) = sock.borrow().try_clone() {
+                                        for id in ids {
+                                            send_close_frame(&mut client, id);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[lua] close_group bad json: {e} ({json_ids})");
+                            }
+                        }
+                        return;
+                    }
+
+                    let mut a = ma.borrow_mut();
+                    match act.as_str() {
+                        "toggle_panel_lock" => a.toggle_panel_lock = true,
+                        "toggle_widgets_lock" => a.toggle_widgets_lock = true,
+                        _ => {}
+                    }
+                }));
+            }
+        }
+
+        if menu_items.is_empty() {
+            return EventResult::None;
+        }
+
+        let win_default = corner_radii(self.panel_position, 6);
+        let item_default = corner_radii(self.panel_position, 4);
+        let win_r = read_radius(&t, "window_radius", win_default);
+        let item_r = read_radius(&t, "item_radius", item_default);
+
+        let style = PopupStyle {
+            window_radius: win_r,
+            item_radius: item_r,
+            ..Default::default()
+        };
+
+        let mut menu = PopupMenu::new(menu_items).with_style(style);
+
+        let (sw, sh) = self.x11.screen_size();
+        let sw = sw as i32;
+        let sh = sh as i32;
+        let screen_rect = nstk::Rect::new(0, 0, sw, sh);
+
+        if let Err(e) = menu.open(Rc::clone(&self.x11), root_x, root_y, screen_rect) {
+            eprintln!("[lua] menu.open error: {e}");
+            return EventResult::None;
+        }
+
+        EventResult::OpenMenu(menu)
+    }
+}
+
+```
+
+=== FILE: src/widget/lua/widget/render.rs ===
+```
+//! `render_field` — вызов `M.render` и применение результата.
+
+use mlua::{Function, Value};
+
+use nstk::{Field, Rect};
+
+use super::super::field_lua::apply_table_to_field;
+use super::LuaWidget;
+
+impl LuaWidget {
+    pub(super) fn render_field(&mut self, field: &mut Field) {
+        if self.disabled {
+            return;
+        }
+        self.install_size();
+        self.install_socket();
+
+        let render = match self.api.get::<Function>("render") {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let area = Rect::new(0, 0, field.w, field.h);
+        let area_t = match self.lua.create_table() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let _ = area_t.set("x", area.x);
+        let _ = area_t.set("y", area.y);
+        let _ = area_t.set("w", area.w);
+        let _ = area_t.set("h", area.h);
+
+        let result: Value = match render.call((&self.state, &area_t)) {
+            Ok(v) => {
+                self.mark_ok();
+                v
+            }
+            Err(e) => {
+                eprintln!("[lua] render error: {e}");
+                self.mark_error();
+                return;
+            }
+        };
+
+        if let Value::Table(t) = result {
+            let has_size = t.get::<i32>("w").is_ok() && t.get::<i32>("h").is_ok();
+            let has_pos = t.get::<i32>("x").is_ok() && t.get::<i32>("y").is_ok();
+            let (x, y) = (field.x, field.y);
+
+            apply_table_to_field(&t, field, &self.lua, &self.state, Some(&self.x11));
+
+            if !has_pos {
+                field.set_position(x, y);
+            }
+            if !has_size {
+                // не трогаем размер
+            }
+
+            eprintln!(
+                "[lua:{}] render_field applied: rect=({},{},{},{}) layer={}",
+                self.id, field.x, field.y, field.w, field.h, field.layer
+            );
+        }
+    }
+}
+```
+
+=== FILE: src/widget/lua/widget/size.rs ===
+```
+//! Размер виджета.
+
+use std::sync::atomic::Ordering;
+
+use nstk::Field;
+
+use super::super::size::LuaSize;
+use super::LuaWidget;
+
+impl LuaWidget {
+    pub(super) fn install_size(&self) {
+        let _ = self.lua.globals().set(
+            "size",
+            LuaSize {
+                length: self.length.clone(),
+                dirty: self.relayout_dirty.clone(),
+                widget_id: self.id.clone(),
+            },
+        );
+    }
+
+    pub(super) fn sync_length_from_api(&self) {
+        if self.length.get().is_some() {
+            return;
+        }
+        if let Ok(v) = self.api.get::<u32>("length") {
+            self.length.set(Some(v));
+        }
+    }
+
+    pub(super) fn compute_size(
+        &self,
+        panel_len: i32,
+        thickness: u32,
+        vertical: bool,
+    ) -> (u32, u32) {
+        self.sync_length_from_api();
+        let margin: u32 = self.api.get("margin").unwrap_or(1);
+        let across = thickness.saturating_sub(2 * margin).max(1);
+
+        let size_mode: String = self
+            .api
+            .get("size_mode")
+            .unwrap_or_else(|_| "<none>".into());
+        let api_length: Option<u32> = self.api.get::<u32>("length").ok();
+
+        let along = if let Some(len) = self.length.get() {
+            if len == 0 {
+                panel_len.max(1) as u32
+            } else {
+                len.max(1)
+            }
+        } else {
+            if size_mode == "fixed" {
+                self.api.get::<u32>("length").unwrap_or(32).max(1)
+            } else {
+                panel_len.max(1) as u32
+            }
+        };
+
+        eprintln!(
+            "[size] '{}' self.length={:?} api.size_mode={:?} api.length={:?} margin={} panel_len={} vertical={} -> along={} across={}",
+            self.id, self.length.get(), size_mode, api_length, margin, panel_len, vertical, along, across
+        );
+
+        if vertical {
+            (across, along)
+        } else {
+            (along, across)
+        }
+    }
+
+    pub fn update_size(
+        &mut self,
+        field: &mut Field,
+        panel_len: i32,
+        thickness: u32,
+        vertical: bool,
+    ) -> bool {
+        if self.disabled {
+            return false;
+        }
+        let dirty = self.relayout_dirty.swap(false, Ordering::Relaxed);
+        let unset = field.w <= 1 && field.h <= 1;
+        if !dirty && !unset {
+            return false;
+        }
+        let (w, h) = self.compute_size(panel_len, thickness, vertical);
+        if field.w != w as i32 || field.h != h as i32 {
+            field.set_size(w as i32, h as i32);
+            true
+        } else {
+            false
+        }
+    }
+}
+```
+
+=== FILE: src/widget/lua/widget/socket.rs ===
+```
+//! Сокет к nsbridge.
+
+use mlua::{Function, Value};
+
+use nstk::Field;
+
+use super::super::socket::LuaSocket;
+use super::LuaWidget;
+
+impl LuaWidget {
+    pub(super) fn install_socket(&self) {
+        if let Some(client) = &self.socket {
+            if let Ok(clone) = client.try_clone() {
+                let _ = self.lua.globals().set(
+                    "socket",
+                    LuaSocket {
+                        client: clone,
+                        pending: Vec::new(),
+                    },
+                );
+                return;
+            }
+        }
+        let _ = self.lua.globals().set("socket", Value::Nil);
+    }
+
+    pub(super) fn drain_socket(&mut self) {
+        if let Some(client) = &mut self.socket {
+            let mut buf = [0u8; 4096];
+            loop {
+                match client.read_into(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_socket_ready_lua(&mut self, field: &mut Field) {
+        let has_handler = !self.disabled
+            && self.api.get::<Function>("on_socket_ready").is_ok();
+
+        if has_handler {
+            self.install_size();
+            self.install_socket();
+            let f = self.api.get::<Function>("on_socket_ready").unwrap();
+            match f.call::<()>(&self.state) {
+                Ok(()) => self.mark_ok(),
+                Err(e) => {
+                    eprintln!("[lua] on_socket_ready error: {e}");
+                    self.mark_error();
+                    self.drain_socket();
+                    return;
+                }
+            }
+            self.render_field(field);
+        } else {
+            self.drain_socket();
+        }
+    }
+}
+```
+
+=== FILE: src/widget/lua/widget/timer.rs ===
+```
+//! Таймер виджета. Создаётся только если в `widget.lua` есть
+//! `M.interval` (мс) и `M.update`.
+
+use std::time::Duration;
+
+use mlua::{Function, Value};
+
+use nstk::{Field, Timer};
+
+use super::LuaWidget;
+
+impl LuaWidget {
+    pub(super) fn setup_timer(&mut self) {
+        let interval_ms: Option<u64> = self.api.get::<u64>("interval").ok();
+        let update_fn = match self.api.get::<Function>("update") {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let ms = match interval_ms {
+            Some(m) => m.max(1),
+            None => return,
+        };
+        let state = self.state.clone();
+        self.timer = Some(Timer::new(Duration::from_millis(ms), move || {
+            let _ = update_fn.call::<()>(&state);
+            true
+        }));
+    }
+
+    pub fn take_timer(&mut self) -> Option<Timer> {
+        self.timer.take()
+    }
+
+    pub fn update_lua(&mut self, field: &mut Field) {
+        if self.disabled {
+            return;
+        }
+        self.install_size();
+        self.install_socket();
+        if let Ok(f) = self.api.get::<Function>("update") {
+            let _ = f.call::<Value>(&self.state);
+        }
+        self.render_field(field);
+    }
+}
+```
+
+=== FILE: src/widget/mod.rs ===
+```
+//! Контракт виджета панели.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use nstk::field::Theme;
+use nstk::popup_menu::PopupMenu;
+use nstk::{Field, Timer};
+
+use crate::app::runtime::MenuAction;
+use crate::panel::PanelPosition;
+
+pub mod lua;
+pub use lua::LuaWidget;
+
+#[derive(Debug, Clone)]
+pub enum WidgetEvent {
+    Click { x: i32, y: i32, root_x: i32, root_y: i32, button: u8 },
+    Release { x: i32, y: i32, root_x: i32, root_y: i32, button: u8 },
+    Hover { x: i32, y: i32, root_x: i32, root_y: i32 },
+    HoverLeave,
+    Scroll { x: i32, y: i32, root_x: i32, root_y: i32, dir: i32 },
+    Key { ch: char, mods: u16 },
+    Custom(String),
+    SocketReady,
+    Timer,
+}
+
+pub enum EventResult {
+    None,
+    Handled,
+    OpenMenu(PopupMenu),
+    OpenPopup(Field),
+    ClosePopup,
+    Custom(String),
+    Quit,
+}
+
+impl Default for EventResult {
+    fn default() -> Self {
+        EventResult::None
+    }
+}
+
+impl EventResult {
+    pub fn needs_render(&self) -> bool {
+        matches!(
+            self,
+            EventResult::Handled
+                | EventResult::OpenMenu(_)
+                | EventResult::OpenPopup(_)
+                | EventResult::ClosePopup
+                | EventResult::Custom(_)
+        )
+    }
+}
+
+pub trait Widget {
+    fn id(&self) -> &str;
+    fn render(&mut self, field: &mut Field, theme: &Theme);
+    fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult;
+
+    fn refresh_size(
+        &mut self,
+        _field: &mut Field,
+        _panel_len: i32,
+        _thickness: u32,
+        _vertical: bool,
+    ) -> bool {
+        false
+    }
+
+    fn layer(&self) -> i32 {
+        0
+    }
+
+    fn take_timer(&mut self) -> Option<Timer> {
+        None
+    }
+
+    fn set_socket(&mut self, _socket: crate::bridge::ipc::UnixStreamClient) {}
+
+    fn take_pending_action(&mut self) -> Option<String> {
+        None
+    }
+
+    fn set_locked_state(&mut self, _panel_locked: bool, _widgets_locked: bool) {}
+
+    fn set_panel_position(&mut self, _pos: PanelPosition, _field: &mut Field, _theme: &Theme) {}
+}
+
+pub fn create(
+    entry: &crate::config::widgets::WidgetEntry,
+    theme: &Theme,
+    x11: Rc<nstk::X11Backend>,
+    panel_position: PanelPosition,
+    menu_action: Rc<RefCell<MenuAction>>,
+) -> Option<Box<dyn Widget>> {
+    if !entry.enabled {
+        eprintln!("[widgets] '{}' disabled in config, skipping", entry.id);
+        return None;
+    }
+    let widget_path = match &entry.widget_path {
+        Some(p) => p,
+        None => {
+            eprintln!("[widgets] '{}' has no widget.lua, skipping", entry.id);
+            return None;
+        }
+    };
+    match LuaWidget::load(
+        entry.id.clone(),
+        widget_path,
+        entry.tooltip_enabled,
+        theme,
+        x11,
+        panel_position,
+        menu_action,
+    ) {
+        Ok(w) => {
+            eprintln!("[widgets] loaded Lua widget '{}'", entry.id);
+            Some(Box::new(w))
+        }
+        Err(e) => {
+            eprintln!("[widgets] failed to load Lua widget '{}': {}", entry.id, e);
+            None
+        }
+    }
+}
+
+```
+
