@@ -127,7 +127,9 @@ pub fn apply_table_to_field(
         let lua = Rc::clone(lua);
         field.set_on_click(move |_field, x, y, button| {
             let _ = lua;
-            let _ = f.borrow().call::<()>((&state, x, y, button));
+            if let Err(e) = f.borrow().call::<()>((&state, x, y, button)) {
+                eprintln!("[lua] field on_click error: {e}");
+            }
         });
     }
     if let Ok(x) = t.get::<i32>("x") {

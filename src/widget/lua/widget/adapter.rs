@@ -41,16 +41,8 @@ impl Widget for LuaWidget {
                         return res;
                     }
 
-                    for (i, ch) in field.children.iter().enumerate() {
-                        let has_cb = ch.callbacks.as_ref().map(|c| c.on_click.is_some()).unwrap_or(false);
-                        let lx = x - ch.x;
-                        let ly = y - ch.y;
-                        let inside = lx >= 0 && lx < ch.w && ly >= 0 && ly < ch.h;
-                        eprintln!(
-                            "[click-dbg]   child[{}]: rect=({},{},{}x{}) rel=({},{}) inside={} vis={} layer={} has_on_click={}",
-                            i, ch.x, ch.y, ch.w, ch.h, lx, ly, inside, ch.visible, ch.layer, has_cb
-                        );
-                    }
+                    self.install_size();
+                    self.install_socket();
 
                     let hit = field.handle_click(x, y, button);
                     eprintln!("[click-dbg] '{}' field.handle_click -> {}", self.id, hit);
