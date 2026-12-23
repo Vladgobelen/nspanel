@@ -35,14 +35,13 @@ impl LuaWidget {
                 v
             }
             Err(e) => {
-                eprintln!("[lua] render error: {e}");
+                eprintln!("[lua:{}] render error: {e}", self.id);
                 self.mark_error();
                 return;
             }
         };
 
         if let Value::Table(t) = result {
-            let has_size = t.get::<i32>("w").is_ok() && t.get::<i32>("h").is_ok();
             let has_pos = t.get::<i32>("x").is_ok() && t.get::<i32>("y").is_ok();
             let (x, y) = (field.x, field.y);
 
@@ -51,14 +50,6 @@ impl LuaWidget {
             if !has_pos {
                 field.set_position(x, y);
             }
-            if !has_size {
-                // не трогаем размер
-            }
-
-            eprintln!(
-                "[lua:{}] render_field applied: rect=({},{},{},{}) layer={}",
-                self.id, field.x, field.y, field.w, field.h, field.layer
-            );
         }
     }
 }

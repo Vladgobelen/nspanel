@@ -1,11 +1,11 @@
-//! `open_popup_lua` — ПКМ и ЛКМ по виджету, когда виджет открывает меню или попап.
+//! `open_popup_lua` и `build_popup_from_table` — меню и всплывающие окна виджетов.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use mlua::{Function, Table, Value};
 
-use nstk::field::{apply_alpha, Invalidate};
+use nstk::field::{apply_alpha, Invalidate, TextAnchor};
 use nstk::popup_menu::{MenuActionKind, PopupMenu, PopupMenuItem, PopupStyle};
 use nstk::slider::{Orientation, Slider, SliderStyle};
 use nstk::x11::window::WindowType;
@@ -15,6 +15,7 @@ use crate::bridge::ipc::UnixStreamClient;
 use crate::panel::PanelPosition;
 use crate::widget::EventResult;
 
+use super::super::field_lua::apply_table_to_field;
 use super::LuaWidget;
 
 fn corner_radii(position: PanelPosition, round: i32) -> (i32, i32, i32, i32) {
@@ -90,6 +91,79 @@ fn add_slider_to_popup(popup: &mut Field, t: &Table) {
     popup.add_child(slider.into_field());
 }
 
+fn add_input_to_popup(popup: &mut Field, t: &Table) {
+    let x: i32 = t.get("x").unwrap_or(10);
+    let y: i32 = t.get("y").unwrap_or(10);
+    let w: i32 = t.get("w").unwrap_or(280);
+    let h: i32 = t.get("h").unwrap_or(28);
+    let value: String = t.get("value").unwrap_or_default();
+    let placeholder: String = t.get("placeholder").unwrap_or_default();
+
+    let buf = Rc::new(RefCell::new(value.clone()));
+    let on_change = t
+        .get::<Function>("on_change")
+        .ok()
+        .map(|f| Rc::new(RefCell::new(f)));
+    let on_submit = t
+        .get::<Function>("on_submit")
+        .ok()
+        .map(|f| Rc::new(RefCell::new(f)));
+
+    let mut fld = Field::new(x, y, w, h);
+    fld.set_bg(Some(Color::rgb(0x16, 0x18, 0x22)));
+    fld.set_border(Some(Color::rgb(0x5A, 0x7A, 0xB8)));
+    fld.set_border_width(1);
+    fld.set_border_radius(4);
+    fld.set_text_size(12.0);
+    fld.set_text_anchor(TextAnchor::TopLeft { padding: 6 });
+    fld.set_text_one_line(true);
+
+    if value.is_empty() {
+        fld.set_text_color(Color::rgb(0x88, 0x90, 0xA4));
+        fld.set_text(placeholder.clone());
+    } else {
+        fld.set_text_color(Color::rgb(0xFF, 0xFF, 0xFF));
+        fld.set_text(format!("{value}|"));
+    }
+
+    fld.focused = true;
+    fld.set_on_key(move |f, ch, _mods| {
+        let mut s = buf.borrow_mut();
+        if ch == '\r' || ch == '\n' {
+            if let Some(cb) = on_submit.as_ref() {
+                if let Err(e) = cb.borrow().call::<()>(s.clone()) {
+                    eprintln!("[lua] input on_submit error: {e}");
+                }
+            }
+            return true;
+        }
+        if ch == '\x08' {
+            s.pop();
+        } else if !ch.is_control() {
+            s.push(ch);
+        } else {
+            return false;
+        }
+
+        if s.is_empty() {
+            f.set_text_color(Color::rgb(0x88, 0x90, 0xA4));
+            f.set_text(placeholder.clone());
+        } else {
+            f.set_text_color(Color::rgb(0xFF, 0xFF, 0xFF));
+            f.set_text(format!("{}|", *s));
+        }
+
+        if let Some(cb) = on_change.as_ref() {
+            if let Err(e) = cb.borrow().call::<()>(s.clone()) {
+                eprintln!("[lua] input on_change error: {e}");
+            }
+        }
+        true
+    });
+
+    popup.add_child(fld);
+}
+
 fn send_close_frame(client: &mut UnixStreamClient, id: u32) {
     let msg = format!(r#"{{"type":"close","id":{}}}"#, id);
     let mut frame = Vec::with_capacity(4 + msg.len());
@@ -108,6 +182,8 @@ fn parse_action_kind(action: &str) -> MenuActionKind {
             Ok(ids) => MenuActionKind::CloseGroup(ids),
             Err(_) => MenuActionKind::None,
         }
+    } else if let Some(rest) = action.strip_prefix("custom:") {
+        MenuActionKind::Custom(rest.to_string())
     } else if action == "toggle_panel_lock" {
         MenuActionKind::TogglePanelLock
     } else if action == "toggle_widgets_lock" {
@@ -167,7 +243,7 @@ impl LuaWidget {
             Ok(f) => f,
             Err(_) => return EventResult::None,
         };
-        let v = match f.call::<Value>((&self.state, _x, _y)) {
+        let v = match f.call::<Value>((&self.state, _x, _y, root_x, root_y)) {
             Ok(v) => {
                 self.mark_ok();
                 v
@@ -184,11 +260,27 @@ impl LuaWidget {
             _ => return EventResult::None,
         };
 
+        let px = t.get::<i32>("x").unwrap_or(root_x);
+        let py = t.get::<i32>("y").unwrap_or(root_y);
+        self.build_popup_from_table(&t, px, py)
+    }
+
+    pub(super) fn build_popup_from_table(
+        &mut self,
+        t: &Table,
+        root_x: i32,
+        root_y: i32,
+    ) -> EventResult {
         let window_type: String = t.get("window_type").unwrap_or_default();
+
+        if window_type == "close_popup" {
+            return EventResult::ClosePopup;
+        }
 
         if window_type == "popup" {
             let w: u16 = t.get("w").unwrap_or(240);
             let h: u16 = t.get("h").unwrap_or(120);
+            let grab: bool = t.get("grab_pointer").unwrap_or(true);
 
             let mut popup = match Field::window_with_type(
                 Rc::clone(&self.x11),
@@ -219,13 +311,13 @@ impl LuaWidget {
                 buf.fill_rounded_rect(
                     area,
                     (6, 6, 6, 6),
-                    apply_alpha(Color::rgb(0x22, 0x22, 0x30), alpha),
+                    apply_alpha(Color::rgb(0x22, 0x24, 0x30), alpha),
                 );
                 buf.draw_rounded_border(
                     area,
                     (6, 6, 6, 6),
                     1,
-                    apply_alpha(Color::rgb(0x60, 0x60, 0x80), alpha),
+                    apply_alpha(Color::rgb(0x55, 0x5A, 0x72), alpha),
                 );
             });
 
@@ -236,18 +328,33 @@ impl LuaWidget {
                         Err(_) => continue,
                     };
                     let is_slider = child_t.get::<bool>("__slider").unwrap_or(false);
+                    let is_input = child_t.get::<bool>("__input").unwrap_or(false);
                     if is_slider {
                         add_slider_to_popup(&mut popup, &child_t);
+                    } else if is_input {
+                        add_input_to_popup(&mut popup, &child_t);
+                    } else {
+                        let mut child = Field::new(0, 0, 1, 1);
+                        apply_table_to_field(
+                            &child_t,
+                            &mut child,
+                            &self.lua,
+                            &self.state,
+                            Some(&self.x11),
+                        );
+                        popup.add_child(child);
                     }
                 }
             }
 
             popup.layout(Rect::new(0, 0, popup.w, popup.h));
             popup.invalidate(Invalidate::Recursive);
-            popup.set_grab_pointer(true);
+            popup.set_grab_pointer(grab);
 
-            if let Some(id) = popup.window_id() {
-                let _ = self.x11.grab_pointer(id);
+            if grab {
+                if let Some(id) = popup.window_id() {
+                    let _ = self.x11.grab_pointer(id);
+                }
             }
 
             if let Err(e) = popup.show() {
@@ -275,11 +382,7 @@ impl LuaWidget {
             return EventResult::None;
         }
 
-        let socket_for_close = self
-            .socket
-            .as_ref()
-            .and_then(|s| s.try_clone().ok())
-            .map(|s| Rc::new(RefCell::new(s)));
+        let socket_for_close = self.socket.as_ref().map(Rc::clone);
         let ma = Rc::clone(&self.menu_action);
 
         let win_default = corner_radii(self.panel_position, 6);
@@ -306,10 +409,9 @@ impl LuaWidget {
                 }
                 MenuActionKind::CloseGroup(ids) => {
                     if let Some(sock) = socket_for_close.as_ref() {
-                        if let Ok(mut client) = sock.borrow().try_clone() {
-                            for id in ids {
-                                send_close_frame(&mut client, *id);
-                            }
+                        let mut client = sock.borrow_mut();
+                        for id in ids {
+                            send_close_frame(&mut client, *id);
                         }
                     }
                 }
@@ -318,6 +420,11 @@ impl LuaWidget {
                 }
                 MenuActionKind::ToggleWidgetsLock => {
                     ma.borrow_mut().toggle_widgets_lock = true;
+                }
+                MenuActionKind::Custom(rest) => {
+                    if let Some((wid, msg)) = rest.split_once(':') {
+                        ma.borrow_mut().custom_action = Some((wid.to_string(), msg.to_string()));
+                    }
                 }
                 MenuActionKind::None => {}
             });

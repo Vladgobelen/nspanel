@@ -1,5 +1,8 @@
 //! `impl Widget for LuaWidget`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use nstk::field::Theme;
 use nstk::{Field, Timer};
 
@@ -18,17 +21,21 @@ impl Widget for LuaWidget {
         self.render_field(field);
     }
 
+    fn tooltip(&mut self, x: i32, y: i32) -> Option<Vec<String>> {
+        self.tooltip_lua(x, y)
+    }
+
     fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult {
         if self.disabled {
-            eprintln!("[click-dbg] widget '{}' is DISABLED", self.id);
+            eprintln!("[CLICK-TRACE:2-WIDGET] widget='{}' DISABLED", self.id);
             return EventResult::None;
         }
         match ev {
             WidgetEvent::Click { x, y, button, root_x, root_y } => {
+                self.sync_screen_coords(field, root_x, root_y, x, y);
                 eprintln!(
-                    "[click-dbg] '{}' Click: local=({},{}) root=({},{}) btn={} | field=({},{},{}x{}) children={}",
-                    self.id, x, y, root_x, root_y, button,
-                    field.x, field.y, field.w, field.h, field.children.len()
+                    "[CLICK-TRACE:2-WIDGET] widget='{}' Click local=({},{}) root=({},{}) field_rect=({},{},{},{}) children={} btn={}",
+                    self.id, x, y, root_x, root_y, field.x, field.y, field.w, field.h, field.child_count(), button
                 );
 
                 if button == 3 {
@@ -45,7 +52,10 @@ impl Widget for LuaWidget {
                     self.install_socket();
 
                     let hit = field.handle_click(x, y, button);
-                    eprintln!("[click-dbg] '{}' field.handle_click -> {}", self.id, hit);
+                    eprintln!(
+                        "[CLICK-TRACE:2b-WIDGET] widget='{}' field.handle_click({}, {}, {}) -> {}",
+                        self.id, x, y, button, hit
+                    );
                     if hit {
                         return EventResult::Handled;
                     }
@@ -53,11 +63,11 @@ impl Widget for LuaWidget {
 
                 EventResult::None
             }
-            WidgetEvent::Release { x, y, button, .. } => {
-                eprintln!("[click-dbg] '{}' Release: local=({},{}) btn={}", self.id, x, y, button);
-                EventResult::None
+            WidgetEvent::Release { .. } => EventResult::None,
+            WidgetEvent::Hover { x, y, root_x, root_y } => {
+                self.sync_screen_coords(field, root_x, root_y, x, y);
+                self.on_hover_lua(field, x, y)
             }
-            WidgetEvent::Hover { x, y, .. } => self.on_hover_lua(field, x, y),
             WidgetEvent::HoverLeave => self.on_hover_lua(field, -1, -1),
             WidgetEvent::Scroll { x, y, dir, .. } => self.on_scroll_lua(field, x, y, dir),
             WidgetEvent::Key { .. } => EventResult::None,
@@ -66,8 +76,11 @@ impl Widget for LuaWidget {
                 EventResult::Handled
             }
             WidgetEvent::Timer => {
-                self.update_lua(field);
-                EventResult::Handled
+                if self.update_lua(field) {
+                    EventResult::Handled
+                } else {
+                    EventResult::None
+                }
             }
             WidgetEvent::Custom(msg) => self.on_custom_action_lua(field, &msg),
         }
@@ -92,7 +105,7 @@ impl Widget for LuaWidget {
     }
 
     fn set_socket(&mut self, socket: UnixStreamClient) {
-        self.socket = Some(socket);
+        self.socket = Some(Rc::new(RefCell::new(socket)));
         self.install_socket();
     }
 

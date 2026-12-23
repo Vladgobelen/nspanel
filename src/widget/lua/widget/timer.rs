@@ -22,8 +22,10 @@ impl LuaWidget {
         };
         let state = self.state.clone();
         self.timer = Some(Timer::new(Duration::from_millis(ms), move || {
-            let _ = update_fn.call::<()>(&state);
-            true
+            match update_fn.call::<Value>(&state) {
+                Ok(Value::Boolean(b)) => b,
+                _ => false,
+            }
         }));
     }
 
@@ -31,15 +33,23 @@ impl LuaWidget {
         self.timer.take()
     }
 
-    pub fn update_lua(&mut self, field: &mut Field) {
+    pub fn update_lua(&mut self, field: &mut Field) -> bool {
         if self.disabled {
-            return;
+            return false;
         }
         self.install_size();
         self.install_socket();
-        if let Ok(f) = self.api.get::<Function>("update") {
-            let _ = f.call::<Value>(&self.state);
+        let changed = if let Ok(f) = self.api.get::<Function>("update") {
+            match f.call::<Value>(&self.state) {
+                Ok(Value::Boolean(b)) => b,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.render_field(field);
         }
-        self.render_field(field);
+        changed
     }
 }

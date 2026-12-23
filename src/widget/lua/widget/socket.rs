@@ -1,4 +1,6 @@
-//! Сокет к nsbridge.
+//! Связь с `nsbridge` по Unix-сокету (`install_socket`, `on_socket_ready_lua`).
+
+use std::rc::Rc;
 
 use mlua::{Function, Value};
 
@@ -9,55 +11,33 @@ use super::LuaWidget;
 
 impl LuaWidget {
     pub(super) fn install_socket(&self) {
-        if let Some(client) = &self.socket {
-            if let Ok(clone) = client.try_clone() {
-                let _ = self.lua.globals().set(
-                    "socket",
-                    LuaSocket {
-                        client: clone,
-                        pending: Vec::new(),
-                    },
-                );
-                return;
-            }
-        }
-        let _ = self.lua.globals().set("socket", Value::Nil);
-    }
-
-    pub(super) fn drain_socket(&mut self) {
-        if let Some(client) = &mut self.socket {
-            let mut buf = [0u8; 4096];
-            loop {
-                match client.read_into(&mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
-                }
-            }
+        let globals = self.lua.globals();
+        if let Some(ref s) = self.socket {
+            let _ = globals.set(
+                "socket",
+                LuaSocket {
+                    widget_id: self.id.clone(),
+                    stream: Rc::clone(s),
+                },
+            );
+        } else {
+            let _ = globals.set("socket", Value::Nil);
         }
     }
 
     pub(super) fn on_socket_ready_lua(&mut self, field: &mut Field) {
-        let has_handler = !self.disabled
-            && self.api.get::<Function>("on_socket_ready").is_ok();
-
-        if has_handler {
-            self.install_size();
-            self.install_socket();
-            let f = self.api.get::<Function>("on_socket_ready").unwrap();
-            match f.call::<()>(&self.state) {
-                Ok(()) => self.mark_ok(),
-                Err(e) => {
-                    eprintln!("[lua] on_socket_ready error: {e}");
-                    self.mark_error();
-                    self.drain_socket();
-                    return;
-                }
-            }
-            self.render_field(field);
-        } else {
-            self.drain_socket();
+        self.install_size();
+        self.install_socket();
+        let f = match self.api.get::<Function>("on_socket_ready") {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        if let Err(e) = f.call::<()>(&self.state) {
+            eprintln!("[lua] on_socket_ready error ({}): {e}", self.id);
+            self.mark_error();
+            return;
         }
+        self.mark_ok();
+        self.render_field(field);
     }
 }

@@ -41,6 +41,7 @@ impl Runtime {
             x11,
             panel,
             popup: None,
+            tooltip: None,
             menu_action,
             config,
             theme,

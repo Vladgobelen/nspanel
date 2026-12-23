@@ -60,6 +60,10 @@ pub trait Widget {
     fn render(&mut self, field: &mut Field, theme: &Theme);
     fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult;
 
+    fn tooltip(&mut self, _x: i32, _y: i32) -> Option<Vec<String>> {
+        None
+    }
+
     fn refresh_size(
         &mut self,
         _field: &mut Field,

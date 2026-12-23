@@ -1,81 +1,99 @@
-//! `socket:read` / `socket:write` — обмен с nsbridge.
-//!
-//! Одна ответственность: `LuaSocket` — `UserData`-обёртка над
-//! `UnixStreamClient` + `frame::parse_frames`. Читает фреймы из
-//! сокета, отдаёт payload'ы в Lua; пишет байты в сокет.
-//!
-//! ## Что делает
-//!
-//! - `socket:read()` → Lua-таблица строк (payload фреймов).
-//!   Формат фрейма: 4 байта длины (BE) + payload. `LuaSocket` держит
-//!   `pending: Vec<u8>` — неразобранный хвост между вызовами.
-//! - `socket:write(bytes)` — отправить байты в сокет. Обычно:
-//!   `socket:write(string.pack(">I4", #msg) .. msg)`.
-//!
-//! ## Как используется
-//!
-//! В Lua:
-//! ```lua
-//! M.on_socket_ready = function(state)
-//!     local frames = socket:read()
-//!     for _, frame in ipairs(frames) do
-//!         local data = json.decode(frame)
-//!         -- ...
-//!     end
-//! end
-//! ```
-//!
-//! ## Чего здесь НЕТ
-//!
-//! - транспорта (это `bridge/ipc/socket.rs`);
-//! - фрейминга (это `bridge/ipc/frame.rs`);
-//! - знания о том, что внутри payload (это виджет).
+//! `socket` userdata для Lua-виджетов (`socket:read()`, `socket:write(frame)`).
 
-use mlua::{LuaString, UserData, UserDataMethods};
+use std::cell::RefCell;
+use std::os::fd::AsRawFd;
+use std::rc::Rc;
 
-use crate::bridge::ipc::{frame, UnixStreamClient};
+use mlua::{Lua, LuaString, UserData, UserDataMethods};
+use nix::errno::Errno;
+use nix::sys::socket::{recv, MsgFlags};
+
+use crate::bridge::ipc::UnixStreamClient;
 
 pub struct LuaSocket {
-    /// Клон сокета (чтобы не отбирать fd у основного `sockets` в
-    /// `app/loop.rs`). `try_clone` делается в `LuaWidget::install_socket`.
-    pub client: UnixStreamClient,
-    /// Неразобранный хвост фреймов. Живёт между вызовами `read`.
-    pub pending: Vec<u8>,
+    pub widget_id: String,
+    pub stream: Rc<RefCell<UnixStreamClient>>,
+}
+
+fn recv_exact_nonblock(fd: i32, buf: &mut [u8]) -> Result<bool, Errno> {
+    let mut read_total = 0;
+    while read_total < buf.len() {
+        match recv(fd, &mut buf[read_total..], MsgFlags::empty()) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read_total += n,
+            Err(Errno::EAGAIN) if read_total == 0 => return Ok(false),
+            Err(Errno::EAGAIN) | Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 impl UserData for LuaSocket {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        // socket:read() -> { "payload1", "payload2", ... }
-        methods.add_method_mut("read", |lua, this, ()| {
-            // 1. Вычитать всё доступное из сокета в pending.
-            let mut temp = [0u8; 4096];
+        methods.add_method_mut("read", |lua: &Lua, this, ()| {
+            let frames_tbl = lua.create_table()?;
+            let fd = this.stream.borrow().as_raw_fd();
+            let mut idx = 1usize;
+
             loop {
-                match this.client.read_into(&mut temp) {
-                    Ok(0) => break, // EOF — дальше read смысла нет
-                    Ok(n) => this.pending.extend_from_slice(&temp[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+                let mut hdr = [0u8; 4];
+                match recv_exact_nonblock(fd, &mut hdr) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        eprintln!("[CLICK-TRACE:SOCK] '{}' read hdr err: {e}", this.widget_id);
+                        break;
+                    }
+                }
+                let len = u32::from_be_bytes(hdr) as usize;
+                if len == 0 || len > 16 * 1024 * 1024 {
+                    break;
+                }
+                let mut body = vec![0u8; len];
+                match recv_exact_nonblock(fd, &mut body) {
+                    Ok(true) => {
+                        let s = lua.create_string(&body)?;
+                        frames_tbl.set(idx, s)?;
+                        idx += 1;
+                    }
+                    Ok(false) => break,
+                    Err(e) => {
+                        eprintln!("[CLICK-TRACE:SOCK] '{}' read body err: {e}", this.widget_id);
+                        break;
+                    }
                 }
             }
 
-            // 2. Разрезать pending на готовые фреймы.
-            let frames = frame::parse_frames(&mut this.pending).unwrap_or_default();
-
-            // 3. Отдать payload'ы в Lua как массив строк.
-            let t = lua.create_table()?;
-            for (i, payload) in frames.into_iter().enumerate() {
-                let s = String::from_utf8_lossy(&payload).to_string();
-                t.set(i + 1, s)?;
-            }
-            Ok(t)
+            Ok(frames_tbl)
         });
 
-        // socket:write(bytes) — отправить байты как есть.
-        // Фрейминг — на Lua-стороне: `string.pack(">I4", #msg) .. msg`.
         methods.add_method_mut("write", |_, this, data: LuaString| {
             let bytes = data.as_bytes();
-            this.client.write_all(&bytes).map_err(mlua::Error::external)?;
-            Ok(())
+            let payload_preview = if bytes.len() > 4 {
+                String::from_utf8_lossy(&bytes[4..]).to_string()
+            } else {
+                format!("<{} bytes>", bytes.len())
+            };
+            match this.stream.borrow_mut().write_all(&bytes) {
+                Ok(()) => {
+                    eprintln!(
+                        "[CLICK-TRACE:3-SOCK-WRITE] '{}' OK ({} bytes) payload={}",
+                        this.widget_id,
+                        bytes.len(),
+                        payload_preview
+                    );
+                    Ok(true)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[CLICK-TRACE:3-SOCK-WRITE] '{}' ERR: {e} payload={}",
+                        this.widget_id,
+                        payload_preview
+                    );
+                    Ok(false)
+                }
+            }
         });
     }
 }
