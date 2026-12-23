@@ -1,4 +1,4 @@
-//! `right_click_lua` — ПКМ по виджету (и ЛКМ, если виджет шлёт popup).
+//! `open_popup_lua` — ПКМ и ЛКМ по виджету, когда виджет открывает меню или попап.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -6,11 +6,12 @@ use std::rc::Rc;
 use mlua::{Function, Table, Value};
 
 use nstk::field::{apply_alpha, Invalidate};
-use nstk::popup_menu::{PopupMenu, PopupMenuItem, PopupStyle};
+use nstk::popup_menu::{MenuActionKind, PopupMenu, PopupMenuItem, PopupStyle};
 use nstk::slider::{Orientation, Slider, SliderStyle};
 use nstk::x11::window::WindowType;
 use nstk::{Color, Field, Rect};
 
+use crate::bridge::ipc::UnixStreamClient;
 use crate::panel::PanelPosition;
 use crate::widget::EventResult;
 
@@ -89,7 +90,7 @@ fn add_slider_to_popup(popup: &mut Field, t: &Table) {
     popup.add_child(slider.into_field());
 }
 
-fn send_close_frame(client: &mut crate::bridge::ipc::UnixStreamClient, id: u32) {
+fn send_close_frame(client: &mut UnixStreamClient, id: u32) {
     let msg = format!(r#"{{"type":"close","id":{}}}"#, id);
     let mut frame = Vec::with_capacity(4 + msg.len());
     frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
@@ -99,9 +100,60 @@ fn send_close_frame(client: &mut crate::bridge::ipc::UnixStreamClient, id: u32) 
     }
 }
 
+fn parse_action_kind(action: &str) -> MenuActionKind {
+    if let Some(cmd) = action.strip_prefix("run:") {
+        MenuActionKind::Run(cmd.trim().to_string())
+    } else if let Some(json_ids) = action.strip_prefix("close_group:") {
+        match serde_json::from_str::<Vec<u32>>(json_ids) {
+            Ok(ids) => MenuActionKind::CloseGroup(ids),
+            Err(_) => MenuActionKind::None,
+        }
+    } else if action == "toggle_panel_lock" {
+        MenuActionKind::TogglePanelLock
+    } else if action == "toggle_widgets_lock" {
+        MenuActionKind::ToggleWidgetsLock
+    } else {
+        MenuActionKind::None
+    }
+}
+
+fn build_menu_items(items_t: &Table) -> Vec<PopupMenuItem> {
+    let mut menu_items: Vec<PopupMenuItem> = Vec::new();
+    for pair in items_t.clone().sequence_values::<Table>() {
+        let item_t = match pair {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let label: String = item_t.get("label").unwrap_or_default();
+        let action: String = item_t.get("action").unwrap_or_default();
+
+        if action == "separator" {
+            menu_items.push(PopupMenuItem::separator());
+            continue;
+        }
+
+        let mut item = if let Ok(sub_t) = item_t.get::<Table>("submenu") {
+            let sub_items = build_menu_items(&sub_t);
+            PopupMenuItem::new(label, MenuActionKind::None).with_submenu(sub_items)
+        } else {
+            PopupMenuItem::new(label, parse_action_kind(&action))
+        };
+
+        if let Ok(sc) = item_t.get::<String>("shortcut") {
+            if !sc.is_empty() {
+                item = item.with_shortcut(sc);
+            }
+        }
+
+        menu_items.push(item);
+    }
+    menu_items
+}
+
 impl LuaWidget {
-    pub(super) fn right_click_lua(
+    pub(super) fn open_popup_lua(
         &mut self,
+        fn_name: &str,
         _field: &mut Field,
         _x: i32,
         _y: i32,
@@ -111,7 +163,7 @@ impl LuaWidget {
         self.install_size();
         self.install_socket();
 
-        let f = match self.api.get::<Function>("right_click") {
+        let f = match self.api.get::<Function>(fn_name) {
             Ok(f) => f,
             Err(_) => return EventResult::None,
         };
@@ -121,7 +173,7 @@ impl LuaWidget {
                 v
             }
             Err(e) => {
-                eprintln!("[lua] right_click error: {e}");
+                eprintln!("[lua] {} error: {e}", fn_name);
                 self.mark_error();
                 return EventResult::None;
             }
@@ -134,7 +186,6 @@ impl LuaWidget {
 
         let window_type: String = t.get("window_type").unwrap_or_default();
 
-        // ---- Сырой Field-попап (со слайдером и т.п.) ----
         if window_type == "popup" {
             let w: u16 = t.get("w").unwrap_or(240);
             let h: u16 = t.get("h").unwrap_or(120);
@@ -207,7 +258,6 @@ impl LuaWidget {
             return EventResult::OpenPopup(popup);
         }
 
-        // ---- Готовый PopupMenu (список пунктов) ----
         if window_type != "popup_menu" {
             return EventResult::None;
         }
@@ -220,57 +270,17 @@ impl LuaWidget {
             }
         };
 
-        let socket_for_close = self.socket.as_ref().and_then(|s| s.try_clone().ok());
-        let socket_for_close: Option<Rc<RefCell<crate::bridge::ipc::UnixStreamClient>>> =
-            socket_for_close.map(|s| Rc::new(RefCell::new(s)));
-
-        let mut menu_items: Vec<PopupMenuItem> = Vec::new();
-        for pair in items_t.sequence_values::<Table>() {
-            let item_t = match pair {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            let label: String = item_t.get("label").unwrap_or_default();
-            let action: String = item_t.get("action").unwrap_or_default();
-            if action == "separator" {
-                menu_items.push(PopupMenuItem::separator());
-            } else {
-                let ma = Rc::clone(&self.menu_action);
-                let act = action.clone();
-                let sock = socket_for_close.as_ref().map(Rc::clone);
-
-                menu_items.push(PopupMenuItem::new(label, move || {
-                    if let Some(json_ids) = act.strip_prefix("close_group:") {
-                        match serde_json::from_str::<Vec<u32>>(json_ids) {
-                            Ok(ids) => {
-                                if let Some(sock) = sock.as_ref() {
-                                    if let Ok(mut client) = sock.borrow().try_clone() {
-                                        for id in ids {
-                                            send_close_frame(&mut client, id);
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[lua] close_group bad json: {e} ({json_ids})");
-                            }
-                        }
-                        return;
-                    }
-
-                    let mut a = ma.borrow_mut();
-                    match act.as_str() {
-                        "toggle_panel_lock" => a.toggle_panel_lock = true,
-                        "toggle_widgets_lock" => a.toggle_widgets_lock = true,
-                        _ => {}
-                    }
-                }));
-            }
-        }
-
+        let menu_items = build_menu_items(&items_t);
         if menu_items.is_empty() {
             return EventResult::None;
         }
+
+        let socket_for_close = self
+            .socket
+            .as_ref()
+            .and_then(|s| s.try_clone().ok())
+            .map(|s| Rc::new(RefCell::new(s)));
+        let ma = Rc::clone(&self.menu_action);
 
         let win_default = corner_radii(self.panel_position, 6);
         let item_default = corner_radii(self.panel_position, 4);
@@ -283,12 +293,37 @@ impl LuaWidget {
             ..Default::default()
         };
 
-        let mut menu = PopupMenu::new(menu_items).with_style(style);
+        let mut menu = PopupMenu::new(menu_items)
+            .with_style(style)
+            .with_executor(move |act| match act {
+                MenuActionKind::Run(cmd) => {
+                    if !cmd.is_empty() {
+                        let _ = std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(format!("{cmd} >/dev/null 2>&1 &"))
+                            .spawn();
+                    }
+                }
+                MenuActionKind::CloseGroup(ids) => {
+                    if let Some(sock) = socket_for_close.as_ref() {
+                        if let Ok(mut client) = sock.borrow().try_clone() {
+                            for id in ids {
+                                send_close_frame(&mut client, *id);
+                            }
+                        }
+                    }
+                }
+                MenuActionKind::TogglePanelLock => {
+                    ma.borrow_mut().toggle_panel_lock = true;
+                }
+                MenuActionKind::ToggleWidgetsLock => {
+                    ma.borrow_mut().toggle_widgets_lock = true;
+                }
+                MenuActionKind::None => {}
+            });
 
         let (sw, sh) = self.x11.screen_size();
-        let sw = sw as i32;
-        let sh = sh as i32;
-        let screen_rect = nstk::Rect::new(0, 0, sw, sh);
+        let screen_rect = nstk::Rect::new(0, 0, sw as i32, sh as i32);
 
         if let Err(e) = menu.open(Rc::clone(&self.x11), root_x, root_y, screen_rect) {
             eprintln!("[lua] menu.open error: {e}");

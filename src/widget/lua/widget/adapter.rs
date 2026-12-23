@@ -32,10 +32,15 @@ impl Widget for LuaWidget {
                 );
 
                 if button == 3 {
-                    return self.right_click_lua(field, x, y, root_x, root_y);
+                    return self.open_popup_lua("right_click", field, x, y, root_x, root_y);
                 }
 
                 if button == 1 {
+                    let res = self.open_popup_lua("left_click", field, x, y, root_x, root_y);
+                    if !matches!(res, EventResult::None) {
+                        return res;
+                    }
+
                     for (i, ch) in field.children.iter().enumerate() {
                         let has_cb = ch.callbacks.as_ref().map(|c| c.on_click.is_some()).unwrap_or(false);
                         let lx = x - ch.x;
