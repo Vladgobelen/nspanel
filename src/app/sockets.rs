@@ -15,8 +15,6 @@ pub fn handle_sockets(
     let mut any = false;
 
     for id in &ids {
-        // `WouldBlock` — не EOF: данных пока нет, клиент жив.
-        // EOF — только `Ok(0)` или реальная ошибка (не WouldBlock).
         let eof = if let Some(s) = sockets.get_mut(id) {
             match s.peek() {
                 Ok(0) => true,
@@ -44,7 +42,18 @@ pub fn handle_sockets(
     }
 
     if any {
-        rt.panel.refresh_sizes();
+        if rt.panel.refresh_sizes() {
+            // После изменения длины виджета (например, window_list или tray)
+            // перерисовываем виджеты с актуальным area.w / area.h.
+            let panel_idx = rt.panel.panel_idx;
+            let children = &mut rt.panel.root.children[panel_idx].children;
+            for (i, w) in rt.panel.widgets.iter_mut().enumerate() {
+                if let Some(field) = children.get_mut(i) {
+                    w.render(field, &rt.theme);
+                }
+            }
+            rt.panel.root.invalidate(nstk::field::Invalidate::Recursive);
+        }
     }
 
     rt.panel.is_dirty()

@@ -96,6 +96,20 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn close_popup_cleanly(rt: &mut Runtime, reason: &str) {
+    if let Some(popup) = rt.popup.take() {
+        eprintln!("[btn-dbg] close_popup_cleanly: reason={reason}");
+        match popup {
+            Popup::Menu(mut m) => m.close(),
+            Popup::Field(mut f) => {
+                f.grab_pointer = false;
+                let _ = f.hide();
+            }
+        }
+        let _ = rt.x11.ungrab_pointer();
+    }
+}
+
 fn apply_panel_edge(rt: &mut Runtime, edge: PanelPosition) {
     if rt.panel.position == edge {
         return;
@@ -165,7 +179,6 @@ fn has_interactive_widget_at(rt: &Runtime, lx: i32, ly: i32) -> bool {
         if i >= rt.panel.widgets.len() {
             break;
         }
-        // Виджет '0' (оверлей панели на layer == 1) не мешает таскать панель за пустое место
         if rt.panel.widgets[i].layer() == 1 {
             continue;
         }
@@ -183,6 +196,51 @@ fn handle_x11_events(
     use x11rb::protocol::Event;
 
     while let Some(ev) = rt.x11.poll_event()? {
+        match &ev {
+            Event::ButtonPress(e) => {
+                eprintln!(
+                    "[btn-dbg] PRESS btn={} win=0x{:x} root=({},{}) local=({},{}) state=0x{:x} popup={} drag_panel={} drag_widget={:?} locked=(panel:{},widgets:{})",
+                    e.detail,
+                    e.event,
+                    e.root_x,
+                    e.root_y,
+                    e.event_x,
+                    e.event_y,
+                    u16::from(e.state),
+                    rt.popup.is_some(),
+                    *dragging_panel,
+                    rt.panel.widget_drag.map(|d| d.original_index),
+                    rt.panel_locked,
+                    rt.widgets_locked,
+                );
+            }
+            Event::ButtonRelease(e) => {
+                eprintln!(
+                    "[btn-dbg] RELEASE btn={} win=0x{:x} root=({},{}) popup={} drag_panel={} drag_widget={:?}",
+                    e.detail,
+                    e.event,
+                    e.root_x,
+                    e.root_y,
+                    rt.popup.is_some(),
+                    *dragging_panel,
+                    rt.panel.widget_drag.map(|d| d.original_index),
+                );
+            }
+            Event::LeaveNotify(e) => {
+                eprintln!(
+                    "[btn-dbg] LEAVE win=0x{:x} mode={:?} detail={:?}",
+                    e.event, e.mode, e.detail
+                );
+            }
+            Event::EnterNotify(e) => {
+                eprintln!(
+                    "[btn-dbg] ENTER win=0x{:x} mode={:?} detail={:?}",
+                    e.event, e.mode, e.detail
+                );
+            }
+            _ => {}
+        }
+
         // 1. Попап — первым.
         if rt.popup.is_some() {
             if let Event::ButtonPress(e) = &ev {
@@ -196,71 +254,79 @@ fn handle_x11_events(
                     }
                     None => false,
                 };
+                eprintln!("[btn-dbg] popup active: click at ({},{}) inside={}", rx, ry, inside);
                 if !inside {
-                    rt.popup = None;
+                    close_popup_cleanly(rt, "click_outside");
                     apply_menu_action(rt);
+                    let on_panel = rt.panel.area().contains(rx, ry);
+                    if !on_panel {
+                        eprintln!("[btn-dbg] click outside both popup and panel -> consumed");
+                        continue;
+                    }
+                    eprintln!("[btn-dbg] forwarding click into panel at ({},{})", rx, ry);
+                }
+            }
+
+            if rt.popup.is_some() {
+                let mut handled = false;
+                let mut closed = false;
+
+                match rt.popup.as_mut() {
+                    Some(Popup::Menu(menu)) => {
+                        if menu.handle_event(&ev, &rt.theme) {
+                            handled = true;
+                            closed = !menu.is_open();
+                        }
+                    }
+                    Some(Popup::Field(p)) => {
+                        let pid = p.window_id();
+                        let is_popup_event = match &ev {
+                            Event::ButtonPress(e) => Some(e.event) == pid,
+                            Event::MotionNotify(e) => Some(e.event) == pid,
+                            Event::ButtonRelease(e) => Some(e.event) == pid,
+                            Event::Expose(e) => Some(e.window) == pid,
+                            _ => false,
+                        };
+                        if is_popup_event {
+                            match &ev {
+                                Event::ButtonPress(e) => {
+                                    let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                    let (lx, ly) = (ax - p.x, ay - p.y);
+                                    let is_drag = p.handle_press(lx, ly, e.detail);
+                                    if !is_drag {
+                                        p.handle_click(lx, ly, e.detail);
+                                    }
+                                }
+                                Event::MotionNotify(e) => {
+                                    let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                    let (lx, ly) = (ax - p.x, ay - p.y);
+                                    p.handle_motion(0, 0, ax, ay);
+                                    p.handle_hover(lx, ly);
+                                }
+                                Event::ButtonRelease(e) => {
+                                    let (ax, ay) = (e.root_x as i32, e.root_y as i32);
+                                    p.handle_release(e.detail, ax, ay, Some(&rt.theme));
+                                }
+                                Event::Expose(e) => {
+                                    if Some(e.window) == pid {
+                                        p.invalidate(Invalidate::Recursive);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            handled = true;
+                        }
+                    }
+                    None => {}
+                }
+
+                if handled {
+                    if closed {
+                        close_popup_cleanly(rt, "popup_closed_after_event");
+                        apply_menu_action(rt);
+                    }
                     continue;
                 }
-            }
-
-            let mut handled = false;
-            let mut closed = false;
-
-            match rt.popup.as_mut() {
-                Some(Popup::Menu(menu)) => {
-                    if menu.handle_event(&ev, &rt.theme) {
-                        handled = true;
-                        closed = !menu.is_open();
-                    }
-                }
-                Some(Popup::Field(p)) => {
-                    let pid = p.window_id();
-                    let is_popup_event = match &ev {
-                        Event::ButtonPress(e) => Some(e.event) == pid,
-                        Event::MotionNotify(e) => Some(e.event) == pid,
-                        Event::ButtonRelease(e) => Some(e.event) == pid,
-                        Event::Expose(e) => Some(e.window) == pid,
-                        _ => false,
-                    };
-                    if is_popup_event {
-                        match &ev {
-                            Event::ButtonPress(e) => {
-                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
-                                let (lx, ly) = (ax - p.x, ay - p.y);
-                                let is_drag = p.handle_press(lx, ly, e.detail);
-                                if !is_drag {
-                                    p.handle_click(lx, ly, e.detail);
-                                }
-                            }
-                            Event::MotionNotify(e) => {
-                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
-                                let (lx, ly) = (ax - p.x, ay - p.y);
-                                p.handle_motion(0, 0, ax, ay);
-                                p.handle_hover(lx, ly);
-                            }
-                            Event::ButtonRelease(e) => {
-                                let (ax, ay) = (e.root_x as i32, e.root_y as i32);
-                                p.handle_release(e.detail, ax, ay, Some(&rt.theme));
-                            }
-                            Event::Expose(e) => {
-                                if Some(e.window) == pid {
-                                    p.invalidate(Invalidate::Recursive);
-                                }
-                            }
-                            _ => {}
-                        }
-                        handled = true;
-                    }
-                }
-                None => {}
-            }
-
-            if handled {
-                if closed {
-                    rt.popup = None;
-                    apply_menu_action(rt);
-                }
-                continue;
             }
         }
 
@@ -273,6 +339,7 @@ fn handle_x11_events(
                 let y = e.root_y as i32;
                 if Some(e.event) == rt.panel.root.window_id() {
                     if rt.panel.handle_press(x, y, e.detail) {
+                        eprintln!("[btn-dbg] step2: widget drag intercepted PRESS at ({},{})", x, y);
                         if let Some(id) = rt.panel.root.window_id() {
                             let _ = rt.x11.grab_pointer(id);
                         }
@@ -295,6 +362,7 @@ fn handle_x11_events(
                 if rt.panel.widget_drag.is_some() {
                     let x = e.root_x as i32;
                     let y = e.root_y as i32;
+                    eprintln!("[btn-dbg] step2: widget drag finished at ({},{})", x, y);
 
                     if let Some(prefs) = rt.panel.handle_release(x, y) {
                         rt.panel.reflow();
@@ -331,6 +399,7 @@ fn handle_x11_events(
                     let lx = e.root_x as i32 - rt.panel.area().x;
                     let ly = e.root_y as i32 - rt.panel.area().y;
                     if !has_interactive_widget_at(rt, lx, ly) {
+                        eprintln!("[btn-dbg] step3: panel drag intercepted PRESS at local=({},{})", lx, ly);
                         *dragging_panel = true;
                         let _ = rt.panel.root.clear_strut();
                         if let Some(id) = rt.panel.root.window_id() {
@@ -354,6 +423,7 @@ fn handle_x11_events(
             }
             Event::ButtonRelease(e) => {
                 if *dragging_panel && e.detail == 1 {
+                    eprintln!("[btn-dbg] step3: panel drag finished");
                     *dragging_panel = false;
                     let _ = rt.x11.ungrab_pointer();
                     let rx = e.root_x as i32;
@@ -379,10 +449,17 @@ fn handle_x11_events(
             Event::ButtonPress(e) => {
                 let x = e.root_x as i32;
                 let y = e.root_y as i32;
-                Some(rt.panel.dispatch(
+                let res = rt.panel.dispatch(
                     WidgetEvent::Click { x, y, root_x: x, root_y: y, button: e.detail },
                     &rt.theme,
-                ))
+                );
+                eprintln!(
+                    "[btn-dbg] step4: Panel::dispatch Click ({},{}) -> {:?}",
+                    x,
+                    y,
+                    std::mem::discriminant(&res)
+                );
+                Some(res)
             }
             Event::ButtonRelease(e) => {
                 let x = e.root_x as i32;
@@ -407,13 +484,15 @@ fn handle_x11_events(
         if let Some(result) = widget_result {
             match result {
                 EventResult::OpenMenu(menu) => {
+                    eprintln!("[btn-dbg] step4: opening Popup::Menu");
                     rt.popup = Some(Popup::Menu(menu));
                 }
                 EventResult::OpenPopup(field) => {
+                    eprintln!("[btn-dbg] step4: opening Popup::Field");
                     rt.popup = Some(Popup::Field(field));
                 }
                 EventResult::ClosePopup => {
-                    rt.popup = None;
+                    close_popup_cleanly(rt, "widget_result_close");
                 }
                 EventResult::Quit => std::process::exit(0),
                 r if r.needs_render() => {
