@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use nstk::field::Invalidate;
 use nstk::geometry::Rect;
-use nstk::{Tooltip, TooltipStyle};
+use nstk::{PopupPlacement, Tooltip, TooltipStyle};
 use x11rb::protocol::Event;
 
 use crate::app::runtime::{Popup, Runtime};
@@ -50,6 +50,33 @@ fn update_tooltip_at(rt: &mut Runtime, root_x: i32, root_y: i32) {
         return;
     }
 
+    // Якорь — конкретный дочерний элемент виджета (иконка на таскбаре) или сам виджет
+    let widget_field = &rt.panel.panel_field().children[idx];
+    let mut anchor = Rect::new(
+        area.x + widget_field.x,
+        area.y + widget_field.y,
+        widget_field.w,
+        widget_field.h,
+    );
+    for child in widget_field.children.iter().rev() {
+        if child.visible && child.rect().contains(wlx, wly) {
+            anchor = Rect::new(
+                area.x + widget_field.x + child.x,
+                area.y + widget_field.y + child.y,
+                child.w,
+                child.h,
+            );
+            break;
+        }
+    }
+
+    let placement = match rt.panel.position {
+        PanelPosition::Top => PopupPlacement::Bottom,
+        PanelPosition::Bottom => PopupPlacement::Top,
+        PanelPosition::Left => PopupPlacement::Right,
+        PanelPosition::Right => PopupPlacement::Left,
+    };
+
     if rt.tooltip.is_none() {
         let Ok(tt) = Tooltip::new(Rc::clone(&rt.x11), TooltipStyle::default()) else {
             return;
@@ -57,28 +84,8 @@ fn update_tooltip_at(rt: &mut Runtime, root_x: i32, root_y: i32) {
         rt.tooltip = Some(tt);
     }
 
-    let joined = lines.join("\n");
-    let style = TooltipStyle::default();
-    let mut max_w = 0.0f32;
-    for line in &lines {
-        let w = rt.theme.font.text_width(line, style.font_size);
-        if w > max_w {
-            max_w = w;
-        }
-    }
-    let line_h = rt.theme.font.line_height(style.font_size).ceil() as i32;
-    let est_w = (max_w.ceil() as i32 + style.padding * 2).clamp(style.min_width, style.max_width);
-    let est_h = (lines.len() as i32 * line_h + style.padding * 2).max(20);
-
-    let (tx, ty) = match rt.panel.position {
-        PanelPosition::Top => (root_x - est_w / 2, area.y + area.h + 4),
-        PanelPosition::Bottom => (root_x - est_w / 2, area.y - est_h - 4),
-        PanelPosition::Left => (area.x + area.w + 4, root_y - est_h / 2),
-        PanelPosition::Right => (area.x - est_w - 4, root_y - est_h / 2),
-    };
-
     if let Some(tt) = rt.tooltip.as_mut() {
-        let _ = tt.show_at(tx, ty, joined, &rt.theme);
+        let _ = tt.show_near(anchor, placement, 4, lines.join("\n"), &rt.theme);
     }
 }
 
