@@ -7,7 +7,7 @@ use std::rc::Rc;
 use mlua::{Lua, RegistryKey};
 use nstk::field::Theme;
 use nstk::popup_menu::{PopupMenu, PopupStyle};
-use nstk::Field;
+use nstk::{Field, PopupWindow};
 
 use crate::app::runtime::MenuAction;
 use crate::bridge::ipc::UnixStreamClient;
@@ -34,7 +34,7 @@ pub enum EventResult {
     None,
     Handled,
     OpenMenu(PopupMenu),
-    OpenPopup(Field, Option<(RegistryKey, RegistryKey)>),
+    OpenPopup(PopupWindow, Option<(RegistryKey, RegistryKey)>),
     ClosePopup,
     Custom(String),
     Quit,

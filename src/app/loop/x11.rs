@@ -15,7 +15,7 @@ use crate::widget::lua::field_lua::sync_popup_from_table;
 use crate::widget::{EventResult, WidgetEvent};
 
 use super::panel_drag::handle_panel_drag;
-use super::popup::{close_popup_cleanly, grab_popup_keyboard, handle_popup_event};
+use super::popup::{close_popup_cleanly, handle_popup_event};
 use super::widget_drag::handle_widget_drag;
 
 pub fn hide_tooltip(rt: &mut Runtime) {
@@ -26,7 +26,7 @@ pub fn hide_tooltip(rt: &mut Runtime) {
 }
 
 fn is_capturing_hotkey(rt: &Runtime) -> bool {
-    if let Some(Popup::Field(_, Some((_, state_key)))) = rt.popup.as_ref() {
+    if let Some(Popup::Window(_, Some((_, state_key)))) = rt.popup.as_ref() {
         if let Ok(st) = rt.lua.registry_value::<Table>(state_key) {
             if let Ok(cap) = st.get::<String>("capturing_hotkey") {
                 return !cap.is_empty();
@@ -37,7 +37,7 @@ fn is_capturing_hotkey(rt: &Runtime) -> bool {
 }
 
 pub fn refresh_open_popup_after_hotkey(rt: &mut Runtime) {
-    if let Some(Popup::Field(p, Some((tbl_key, state_key)))) = rt.popup.as_mut() {
+    if let Some(Popup::Window(p, Some((tbl_key, state_key)))) = rt.popup.as_mut() {
         if let (Ok(tbl), Ok(st)) = (
             rt.lua.registry_value::<Table>(tbl_key),
             rt.lua.registry_value::<Table>(state_key),
@@ -45,10 +45,9 @@ pub fn refresh_open_popup_after_hotkey(rt: &mut Runtime) {
             if let Ok(on_sync) = tbl.get::<mlua::Function>("on_sync") {
                 let _ = on_sync.call::<()>(&st);
             }
-            sync_popup_from_table(&tbl, p, &rt.lua, &st);
-            p.invalidate(Invalidate::Recursive);
-            p.render(&rt.theme);
-            p.clear_dirty();
+            sync_popup_from_table(&tbl, &mut p.field, &rt.lua, &st);
+            p.field.invalidate(Invalidate::Recursive);
+            p.render_if_dirty(&rt.theme);
         }
     }
 }
@@ -261,15 +260,10 @@ fn dispatch_to_widgets(rt: &mut Runtime, ev: &Event) {
                 close_popup_cleanly(rt);
                 rt.popup = Some(Popup::Menu(menu));
             }
-            EventResult::OpenPopup(field, spec) => {
+            EventResult::OpenPopup(win, spec) => {
                 hide_tooltip(rt);
                 close_popup_cleanly(rt);
-                if field.grab_pointer {
-                    if let Some(wid) = field.window_id() {
-                        grab_popup_keyboard(&rt.x11, wid);
-                    }
-                }
-                rt.popup = Some(Popup::Field(field, spec));
+                rt.popup = Some(Popup::Window(win, spec));
             }
             EventResult::ClosePopup => {
                 close_popup_cleanly(rt);

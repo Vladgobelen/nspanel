@@ -1,14 +1,14 @@
-//! `open_popup_lua` и `build_popup_from_table` — меню и всплывающие окна виджетов.
+//! `open_popup_lua` и `build_popup_from_table` — меню и всплывающие окна виджетов поверх `nstk`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use mlua::{Function, Lua, Table, Value};
 
-use nstk::field::{apply_alpha, Invalidate, TextAnchor};
 use nstk::popup_menu::{MenuActionKind, PopupMenu, PopupMenuItem, PopupStyle};
-use nstk::x11::window::WindowType;
-use nstk::{Color, Field, Rect};
+use nstk::popup_window::{PopupWindow, PopupWindowStyle};
+use nstk::text_input::{TextInput, TextInputStyle};
+use nstk::Field;
 
 use crate::bridge::ipc::UnixStreamClient;
 use crate::panel::PanelPosition;
@@ -43,7 +43,7 @@ fn read_radius(
     }
 }
 
-fn add_slider_to_popup(popup: &mut Field, t: &Table, lua: &Rc<Lua>, state: &Table) {
+fn add_slider_to_popup(popup: &mut PopupWindow, t: &Table, lua: &Rc<Lua>, state: &Table) {
     let init_v = t.get::<f64>("value").unwrap_or(0.0);
     let _ = t.set("_synced_value", init_v);
     if let Some(slider) = build_slider(t, lua, state) {
@@ -51,7 +51,7 @@ fn add_slider_to_popup(popup: &mut Field, t: &Table, lua: &Rc<Lua>, state: &Tabl
     }
 }
 
-fn add_input_to_popup(popup: &mut Field, t: &Table) {
+fn add_input_to_popup(popup: &mut PopupWindow, t: &Table) {
     let x: i32 = t.get("x").unwrap_or(10);
     let y: i32 = t.get("y").unwrap_or(10);
     let w: i32 = t.get("w").unwrap_or(280);
@@ -59,69 +59,27 @@ fn add_input_to_popup(popup: &mut Field, t: &Table) {
     let value: String = t.get("value").unwrap_or_default();
     let placeholder: String = t.get("placeholder").unwrap_or_default();
 
-    let buf = Rc::new(RefCell::new(value.clone()));
-    let on_change = t
-        .get::<Function>("on_change")
-        .ok()
-        .map(|f| Rc::new(RefCell::new(f)));
-    let on_submit = t
-        .get::<Function>("on_submit")
-        .ok()
-        .map(|f| Rc::new(RefCell::new(f)));
+    let mut input = TextInput::new(x, y, w, h, value, placeholder, TextInputStyle::default());
 
-    let mut fld = Field::new(x, y, w, h);
-    fld.set_bg(Some(Color::rgb(0x16, 0x18, 0x22)));
-    fld.set_border(Some(Color::rgb(0x5A, 0x7A, 0xB8)));
-    fld.set_border_width(1);
-    fld.set_border_radius(4);
-    fld.set_text_size(12.0);
-    fld.set_text_anchor(TextAnchor::TopLeft { padding: 6 });
-    fld.set_text_one_line(true);
-
-    if value.is_empty() {
-        fld.set_text_color(Color::rgb(0x88, 0x90, 0xA4));
-        fld.set_text(placeholder.clone());
-    } else {
-        fld.set_text_color(Color::rgb(0xFF, 0xFF, 0xFF));
-        fld.set_text(format!("{value}|"));
-    }
-
-    fld.focused = true;
-    fld.set_on_key(move |f, ch, _mods| {
-        let mut s = buf.borrow_mut();
-        if ch == '\r' || ch == '\n' {
-            if let Some(cb) = on_submit.as_ref() {
-                if let Err(e) = cb.borrow().call::<()>(s.clone()) {
-                    eprintln!("[lua] input on_submit error: {e}");
-                }
-            }
-            return true;
-        }
-        if ch == '\x08' {
-            s.pop();
-        } else if !ch.is_control() {
-            s.push(ch);
-        } else {
-            return false;
-        }
-
-        if s.is_empty() {
-            f.set_text_color(Color::rgb(0x88, 0x90, 0xA4));
-            f.set_text(placeholder.clone());
-        } else {
-            f.set_text_color(Color::rgb(0xFF, 0xFF, 0xFF));
-            f.set_text(format!("{}|", *s));
-        }
-
-        if let Some(cb) = on_change.as_ref() {
-            if let Err(e) = cb.borrow().call::<()>(s.clone()) {
+    if let Ok(f) = t.get::<Function>("on_change") {
+        let cb = Rc::new(RefCell::new(f));
+        input.set_on_change(move |txt| {
+            if let Err(e) = cb.borrow().call::<()>(txt) {
                 eprintln!("[lua] input on_change error: {e}");
             }
-        }
-        true
-    });
+        });
+    }
 
-    popup.add_child(fld);
+    if let Ok(f) = t.get::<Function>("on_submit") {
+        let cb = Rc::new(RefCell::new(f));
+        input.set_on_submit(move |txt| {
+            if let Err(e) = cb.borrow().call::<()>(txt) {
+                eprintln!("[lua] input on_submit error: {e}");
+            }
+        });
+    }
+
+    popup.add_child(input.into_field());
 }
 
 fn send_close_frame(client: &mut UnixStreamClient, id: u32) {
@@ -239,14 +197,21 @@ impl LuaWidget {
             let h: u16 = t.get("h").unwrap_or(120);
             let grab: bool = t.get("grab_pointer").unwrap_or(true);
 
-            let mut popup = match Field::window_with_type(
+            let win_style = PopupWindowStyle {
+                bg: self.popup_style.bg,
+                border: self.popup_style.border,
+                border_width: 1,
+                radius: (6, 6, 6, 6),
+            };
+
+            let mut popup = match PopupWindow::new(
                 Rc::clone(&self.x11),
-                WindowType::PopupMenu,
-                false,
                 root_x,
                 root_y,
                 w,
                 h,
+                grab,
+                win_style,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -254,31 +219,7 @@ impl LuaWidget {
                     return EventResult::None;
                 }
             };
-
-            let (sw, sh) = self.x11.screen_size();
-            let screen_rect = Rect::new(0, 0, sw as i32, sh as i32);
-            popup.set_clamp_to_screen(true);
-            popup.set_bounds(Some(screen_rect));
-
-            if let Err(e) = popup.apply_geometry() {
-                eprintln!("[lua] popup apply_geometry error: {e}");
-            }
-
-            let pop_bg = self.popup_style.bg;
-            let pop_border = self.popup_style.border;
-            popup.set_on_draw(move |buf, area, _theme, alpha| {
-                buf.fill_rounded_rect(
-                    area,
-                    (6, 6, 6, 6),
-                    apply_alpha(pop_bg, alpha),
-                );
-                buf.draw_rounded_border(
-                    area,
-                    (6, 6, 6, 6),
-                    1,
-                    apply_alpha(pop_border, alpha),
-                );
-            });
+            popup.set_grab_keyboard(grab);
 
             if let Ok(children_t) = t.get::<Table>("children") {
                 for pair in children_t.sequence_values::<Table>() {
@@ -306,18 +247,8 @@ impl LuaWidget {
                 }
             }
 
-            popup.layout(Rect::new(0, 0, popup.w, popup.h));
-            popup.invalidate(Invalidate::Recursive);
-            popup.set_grab_pointer(grab);
-
-            if grab {
-                if let Some(id) = popup.window_id() {
-                    let _ = self.x11.grab_pointer(id);
-                }
-            }
-
-            if let Err(e) = popup.show() {
-                eprintln!("[lua] popup show error: {e}");
+            if let Err(e) = popup.open() {
+                eprintln!("[lua] popup open error: {e}");
                 return EventResult::None;
             }
 

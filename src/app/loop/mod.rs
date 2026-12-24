@@ -1,6 +1,5 @@
 //! Главный триггерный poll-цикл панели (`PollTimeout::NONE`, ноль таймеров и поллинга).
 
-pub mod keys;
 pub mod panel_drag;
 pub mod popup;
 pub mod widget_drag;
@@ -70,11 +69,8 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
 
         reconnect_at = maybe_reconnect(rt, &mut socket, reconnect_at, Instant::now());
 
-        if let Some(Popup::Field(p, _)) = rt.popup.as_mut() {
-            if p.is_dirty() {
-                p.render(&rt.theme);
-                p.clear_dirty();
-            }
+        if let Some(Popup::Window(p, _)) = rt.popup.as_mut() {
+            p.render_if_dirty(&rt.theme);
         }
     }
 }

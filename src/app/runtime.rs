@@ -8,7 +8,7 @@ use mlua::{Lua, RegistryKey};
 use nstk::field::Theme;
 use nstk::popup_menu::{PopupMenu, PopupStyle};
 use nstk::x11::X11Backend;
-use nstk::{Color, Field, Rect, Tooltip, TooltipStyle};
+use nstk::{Color, PopupWindow, Rect, Tooltip, TooltipStyle};
 
 use crate::config::Config;
 use crate::panel::{Panel, PanelPosition};
@@ -21,10 +21,10 @@ pub struct MenuAction {
     pub custom_action: Option<(String, String)>,
 }
 
-/// Открытый попап: либо готовое меню, либо сырой Field с опциональной Lua-спецификацией для мгновенного обновления.
+/// Открытый попап: либо контекстное меню (`PopupMenu`), либо окно (`PopupWindow`) с опциональной Lua-спецификацией.
 pub enum Popup {
     Menu(PopupMenu),
-    Field(Field, Option<(RegistryKey, mlua::RegistryKey)>),
+    Window(PopupWindow, Option<(RegistryKey, mlua::RegistryKey)>),
 }
 
 pub struct Runtime {

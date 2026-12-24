@@ -52,18 +52,17 @@ pub fn handle_socket(
 
     rt.panel.notify_socket_frames(&frames, &rt.theme);
 
-    if theme_updated && rt.de_settings_open && matches!(rt.popup, Some(Popup::Field(_, _))) {
+    if theme_updated && rt.de_settings_open && matches!(rt.popup, Some(Popup::Window(_, _))) {
         if let Some(idx) = rt.panel.index_of("0") {
             let res = rt
                 .panel
                 .dispatch_to(idx, WidgetEvent::Custom("open_de_settings".into()), &rt.theme);
-            if let EventResult::OpenPopup(field, spec) = res {
+            if let EventResult::OpenPopup(win, spec) = res {
                 close_popup_cleanly(rt);
                 rt.de_settings_open = true;
-                rt.popup = Some(Popup::Field(field, spec));
-                if let Some(Popup::Field(p, _)) = rt.popup.as_mut() {
-                    p.render(&rt.theme);
-                    p.clear_dirty();
+                rt.popup = Some(Popup::Window(win, spec));
+                if let Some(Popup::Window(p, _)) = rt.popup.as_mut() {
+                    p.render_if_dirty(&rt.theme);
                 }
             }
         }
