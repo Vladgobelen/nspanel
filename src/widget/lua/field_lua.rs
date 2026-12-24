@@ -9,6 +9,8 @@ use nstk::color::Color;
 use nstk::field::{Field, Invalidate, TextAnchor};
 use nstk::x11::X11Backend;
 
+use super::slider_lua::build_slider;
+
 pub fn install(lua: &Lua, globals: &Table) -> mlua::Result<()> {
     let f = lua.create_function(|_, t: Table| {
         t.set("__field", true)?;
@@ -147,6 +149,57 @@ pub fn apply_table_to_field(
     }
     if let Ok(children_t) = t.get::<Table>("children") {
         apply_children(children_t, field, lua, state);
+    }
+}
+
+/// Синхронизировать открытый попап из обновлённой Lua-таблицы.
+pub fn sync_popup_from_table(t: &Table, popup: &mut Field, lua: &Rc<Lua>, state: &Table) {
+    if let (Ok(w), Ok(h)) = (t.get::<i32>("w"), t.get::<i32>("h")) {
+        if w > 0 && h > 0 && (popup.w != w || popup.h != h) {
+            popup.set_size(w, h);
+        }
+    }
+
+    let Ok(children_t) = t.get::<Table>("children") else {
+        return;
+    };
+    let n = children_t.raw_len();
+    let existing = popup.child_count();
+    let common = n.min(existing);
+
+    for i in 0..common {
+        let Ok(child_t) = children_t.get::<Table>(i + 1) else {
+            continue;
+        };
+        if child_t.get::<bool>("__input").unwrap_or(false) {
+            continue;
+        }
+        if child_t.get::<bool>("__slider").unwrap_or(false) {
+            if let Some(child) = popup.child_mut(i) {
+                let cur_v = child_t.get::<f64>("value").unwrap_or(0.0);
+                let prev_v = child_t.get::<f64>("_synced_value").unwrap_or(f64::NAN);
+                eprintln!(
+                    "[HK-DEBUG] slider[{}] pressed={} cur_v={} prev_v={}",
+                    i,
+                    child.is_pressed(),
+                    cur_v,
+                    prev_v
+                );
+                if !child.is_pressed() {
+                    if (cur_v - prev_v).abs() > f64::EPSILON {
+                        let _ = child_t.set("_synced_value", cur_v);
+                        if let Some(s) = build_slider(&child_t, lua, state) {
+                            *child = s.into_field();
+                            eprintln!("[HK-DEBUG] slider[{}] rebuilt with value={}", i, cur_v);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(child) = popup.child_mut(i) {
+            apply_table_to_field(&child_t, child, lua, state, None);
+        }
     }
 }
 

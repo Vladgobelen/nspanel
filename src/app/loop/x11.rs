@@ -1,7 +1,8 @@
-//! Чтение и диспетчеризация X11-событий панели.
+//! Чтение и диспетчеризация X11-событий панели + глобальные хоткеи виджетов.
 
 use std::rc::Rc;
 
+use mlua::Table;
 use nstk::field::Invalidate;
 use nstk::geometry::Rect;
 use nstk::{PopupPlacement, Tooltip};
@@ -10,16 +11,45 @@ use x11rb::protocol::Event;
 
 use crate::app::runtime::{Popup, Runtime};
 use crate::panel::PanelPosition;
+use crate::widget::lua::field_lua::sync_popup_from_table;
 use crate::widget::{EventResult, WidgetEvent};
 
 use super::panel_drag::handle_panel_drag;
-use super::popup::{close_popup_cleanly, handle_popup_event};
+use super::popup::{close_popup_cleanly, grab_popup_keyboard, handle_popup_event};
 use super::widget_drag::handle_widget_drag;
 
 pub fn hide_tooltip(rt: &mut Runtime) {
     rt.tooltip_target = None;
     if let Some(tt) = rt.tooltip.as_mut() {
         tt.hide();
+    }
+}
+
+fn is_capturing_hotkey(rt: &Runtime) -> bool {
+    if let Some(Popup::Field(_, Some((_, state_key)))) = rt.popup.as_ref() {
+        if let Ok(st) = rt.lua.registry_value::<Table>(state_key) {
+            if let Ok(cap) = st.get::<String>("capturing_hotkey") {
+                return !cap.is_empty();
+            }
+        }
+    }
+    false
+}
+
+pub fn refresh_open_popup_after_hotkey(rt: &mut Runtime) {
+    if let Some(Popup::Field(p, Some((tbl_key, state_key)))) = rt.popup.as_mut() {
+        if let (Ok(tbl), Ok(st)) = (
+            rt.lua.registry_value::<Table>(tbl_key),
+            rt.lua.registry_value::<Table>(state_key),
+        ) {
+            if let Ok(on_sync) = tbl.get::<mlua::Function>("on_sync") {
+                let _ = on_sync.call::<()>(&st);
+            }
+            sync_popup_from_table(&tbl, p, &rt.lua, &st);
+            p.invalidate(Invalidate::Recursive);
+            p.render(&rt.theme);
+            p.clear_dirty();
+        }
     }
 }
 
@@ -62,7 +92,6 @@ fn update_tooltip_at(rt: &mut Runtime, root_x: i32, root_y: i32) {
         }
     }
 
-    // Триггер: не пересчитываем и не дёргаем Lua/X11, пока курсор остаётся на том же элементе
     let target = (idx, anchor);
     if rt.tooltip_target == Some(target) {
         return;
@@ -118,6 +147,22 @@ pub fn handle_x11_events(
     let mut pending_motion: Option<MotionNotifyEvent> = None;
 
     while let Some(ev) = rt.x11.poll_event()? {
+        if !is_capturing_hotkey(rt) {
+            if let Event::KeyPress(e) = &ev {
+                if let Some((w_idx, action)) = rt.hotkeys.match_event(e.detail, u16::from(e.state)) {
+                    let res = rt
+                        .panel
+                        .dispatch_to(w_idx, WidgetEvent::Hotkey(action), &rt.theme);
+                    if res.needs_render() {
+                        rt.panel.render(&rt.theme);
+                        rt.panel.root.clear_dirty();
+                    }
+                    refresh_open_popup_after_hotkey(rt);
+                    continue;
+                }
+            }
+        }
+
         if let Event::ButtonPress(_) = &ev {
             hide_tooltip(rt);
         }
@@ -134,7 +179,6 @@ pub fn handle_x11_events(
             continue;
         }
 
-        // Коалесинг подряд идущих MotionNotify в одной пачке событий X11
         if let Event::MotionNotify(e) = ev {
             if Some(e.event) == rt.panel.root.window_id() {
                 pending_motion = Some(e);
@@ -217,10 +261,15 @@ fn dispatch_to_widgets(rt: &mut Runtime, ev: &Event) {
                 close_popup_cleanly(rt);
                 rt.popup = Some(Popup::Menu(menu));
             }
-            EventResult::OpenPopup(field) => {
+            EventResult::OpenPopup(field, spec) => {
                 hide_tooltip(rt);
                 close_popup_cleanly(rt);
-                rt.popup = Some(Popup::Field(field));
+                if field.grab_pointer {
+                    if let Some(wid) = field.window_id() {
+                        grab_popup_keyboard(&rt.x11, wid);
+                    }
+                }
+                rt.popup = Some(Popup::Field(field, spec));
             }
             EventResult::ClosePopup => {
                 close_popup_cleanly(rt);

@@ -1,6 +1,7 @@
 //! `impl Widget for LuaWidget`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use nstk::field::Theme;
@@ -26,6 +27,10 @@ impl Widget for LuaWidget {
         self.tooltip_lua(x, y)
     }
 
+    fn hotkeys(&self) -> HashMap<String, String> {
+        self.current_hotkeys()
+    }
+
     fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult {
         if self.disabled {
             return EventResult::None;
@@ -40,6 +45,15 @@ impl Widget for LuaWidget {
                         return res;
                     }
                     return self.open_icon_theme_menu(root_x, root_y);
+                }
+
+                if button == 2 {
+                    let res = self.open_popup_lua("middle_click", field, x, y, root_x, root_y);
+                    if !matches!(res, EventResult::None) {
+                        return res;
+                    }
+                    self.render_field(field);
+                    return EventResult::Handled;
                 }
 
                 if button == 1 {
@@ -63,6 +77,7 @@ impl Widget for LuaWidget {
             WidgetEvent::HoverLeave => self.on_hover_lua(field, -1, -1),
             WidgetEvent::Scroll { x, y, dir, .. } => self.on_scroll_lua(field, x, y, dir),
             WidgetEvent::Key { .. } => EventResult::None,
+            WidgetEvent::Hotkey(name) => self.on_hotkey_lua(field, &name),
             WidgetEvent::Custom(msg) => self.on_custom_action_lua(field, &msg),
         }
     }

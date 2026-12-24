@@ -18,13 +18,14 @@ use crate::bridge::connect::socket_path;
 use crate::config::Config;
 use crate::panel::{Panel, PanelPosition};
 use crate::widget;
+use crate::widget::lua::hotkeys::WidgetHotkeys;
 
 impl Runtime {
     pub fn setup() -> Result<Self, Box<dyn std::error::Error>> {
-        let lua = widget::lua::create_shared_lua()?;
+        let (x11, screen_w, screen_h) = setup_x11()?;
+        let lua = widget::lua::create_shared_lua(Rc::clone(&x11))?;
         let config = Config::load_default(&lua)?;
         let theme = setup_theme(&config)?;
-        let (x11, screen_w, screen_h) = setup_x11()?;
         let menu_action = Rc::new(RefCell::new(MenuAction::default()));
         let mut panel = setup_panel(&config, &theme, Rc::clone(&x11), screen_w, screen_h)?;
         setup_widgets(
@@ -50,10 +51,11 @@ impl Runtime {
         tooltip_style.bg = theme.bg;
         tooltip_style.text_color = theme.fg;
 
-        Ok(Self {
+        let mut rt = Self {
             lua,
             x11,
             panel,
+            hotkeys: WidgetHotkeys::default(),
             popup: None,
             de_settings_open: false,
             tooltip: None,
@@ -69,7 +71,9 @@ impl Runtime {
             screen_w,
             screen_h,
             bridge_path,
-        })
+        };
+        rt.rebind_all_hotkeys();
+        Ok(rt)
     }
 }
 

@@ -221,7 +221,9 @@ impl Panel {
                     EventResult::None
                 }
             }
-            WidgetEvent::Key { .. } | WidgetEvent::Custom(_) => EventResult::None,
+            WidgetEvent::Key { .. } | WidgetEvent::Hotkey(_) | WidgetEvent::Custom(_) => {
+                EventResult::None
+            }
         }
     }
 
@@ -253,7 +255,7 @@ impl Panel {
                 }
                 self.root.mark_dirty();
             }
-            EventResult::OpenMenu(_) | EventResult::OpenPopup(_) | EventResult::ClosePopup => {
+            EventResult::OpenMenu(_) | EventResult::OpenPopup(_, _) | EventResult::ClosePopup => {
                 return result;
             }
             EventResult::Custom(_) => {

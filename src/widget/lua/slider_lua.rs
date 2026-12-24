@@ -53,21 +53,17 @@ pub fn build_slider(
 
     if let Ok(cb) = t.get::<Function>("on_change") {
         let cb = Rc::new(RefCell::new(cb));
-        let st = state.clone();
-        let lua = Rc::clone(lua);
+        let _ = (lua, state);
         slider.set_on_change(move |v| {
-            let _ = lua;
-            let _ = cb.borrow().call::<()>((&st, v));
+            let _ = cb.borrow().call::<()>(v);
         });
     }
 
     if let Ok(cb) = t.get::<Function>("on_release") {
         let cb = Rc::new(RefCell::new(cb));
-        let st = state.clone();
-        let lua = Rc::clone(lua);
+        let _ = (lua, state);
         slider.set_on_release(move |v| {
-            let _ = lua;
-            let _ = cb.borrow().call::<()>((&st, v));
+            let _ = cb.borrow().call::<()>(v);
         });
     }
 

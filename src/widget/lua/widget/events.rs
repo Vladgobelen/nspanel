@@ -1,4 +1,4 @@
-//! События: `on_hover`, `on_scroll`, `on_custom_action`, `tooltip`.
+//! События: `on_hover`, `on_scroll`, `on_hotkey`, `on_custom_action`, `tooltip`.
 
 use mlua::{Function, Value};
 
@@ -121,6 +121,33 @@ impl LuaWidget {
             }
             Err(e) => {
                 eprintln!("[lua] on_scroll error: {e}");
+                self.mark_error();
+                EventResult::None
+            }
+        }
+    }
+
+    pub(super) fn on_hotkey_lua(
+        &mut self,
+        field: &mut Field,
+        name: &str,
+    ) -> EventResult {
+        let f = match self.api.get::<Function>("on_hotkey") {
+            Ok(f) => f,
+            Err(_) => return EventResult::None,
+        };
+        match f.call::<Value>((&self.state, name)) {
+            Ok(v) => {
+                self.mark_ok();
+                if v.as_boolean().unwrap_or(false) {
+                    self.render_field(field);
+                    EventResult::Handled
+                } else {
+                    EventResult::None
+                }
+            }
+            Err(e) => {
+                eprintln!("[lua:{}] on_hotkey error: {e}", self.id);
                 self.mark_error();
                 EventResult::None
             }

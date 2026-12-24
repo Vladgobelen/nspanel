@@ -1,11 +1,4 @@
 //! Конфиг виджетов: папка `widgets/<dir>/` рядом с `config.lua`.
-//!
-//! В каждой папке:
-//! - `config.lua` (обязательно) — таблица: `id`, `type`, `side`,
-//!   `priority`, `enabled`, `tooltip_enabled`, `layer`, `alpha`,
-//!   `size_mode`, `length`, `margin`, `icon_mode`, плюс любые параметры виджета
-//!   (`format`, `text`, `font_size`, ...).
-//! - `widget.lua` (опционально) — код Lua-виджета.
 
 pub mod load;
 pub mod save;
@@ -37,6 +30,7 @@ pub struct WidgetEntry {
     pub enabled: bool,
     pub tooltip_enabled: bool,
     pub params: HashMap<String, ParamValue>,
+    pub hotkeys: HashMap<String, String>,
 }
 
 /// Значения параметров виджета, прочитанные из `config.lua`.

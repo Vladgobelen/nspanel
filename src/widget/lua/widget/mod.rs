@@ -8,6 +8,7 @@ pub mod size;
 pub mod socket;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -51,6 +52,7 @@ pub struct LuaWidget {
     pub panel_position: PanelPosition,
     pub menu_action: Rc<RefCell<MenuAction>>,
     pub popup_style: PopupStyle,
+    pub initial_hotkeys: HashMap<String, String>,
 }
 
 fn is_dark_argb(argb: u32) -> bool {
@@ -141,6 +143,14 @@ impl LuaWidget {
         };
         state.set("panel_position", pos_str)?;
         state.set("widget_dir", widget_dir.to_string_lossy().as_ref())?;
+        state.set("widget_id", entry.id.as_str())?;
+
+        if let Ok(hk_tbl) = lua.create_table() {
+            for (k, v) in &entry.hotkeys {
+                let _ = hk_tbl.set(k.as_str(), v.as_str());
+            }
+            let _ = state.set("hotkeys", hk_tbl);
+        }
 
         if let Ok(init_theme) = lua.create_table() {
             let _ = init_theme.set("panel_bg", theme.bg.0);
@@ -169,10 +179,28 @@ impl LuaWidget {
             panel_position,
             menu_action,
             popup_style: PopupStyle::default(),
+            initial_hotkeys: entry.hotkeys.clone(),
         };
         widget.sync_widget_icon();
         widget.sync_length_from_api();
         Ok(widget)
+    }
+
+    pub fn current_hotkeys(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if let Ok(tbl) = self.state.get::<Table>("hotkeys") {
+            for pair in tbl.pairs::<String, String>() {
+                if let Ok((k, v)) = pair {
+                    let c = v.trim();
+                    if !k.is_empty() && !c.is_empty() {
+                        out.insert(k, c.to_string());
+                    }
+                }
+            }
+            return out;
+        }
+        out.extend(self.initial_hotkeys.clone());
+        out
     }
 
     pub fn update_env_socket(&self) {

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use mlua::Lua;
+use mlua::{Lua, RegistryKey};
 use nstk::field::Theme;
 use nstk::popup_menu::{PopupMenu, PopupStyle};
 use nstk::x11::X11Backend;
@@ -12,6 +12,7 @@ use nstk::{Color, Field, Rect, Tooltip, TooltipStyle};
 
 use crate::config::Config;
 use crate::panel::{Panel, PanelPosition};
+use crate::widget::lua::hotkeys::WidgetHotkeys;
 
 #[derive(Default)]
 pub struct MenuAction {
@@ -20,10 +21,10 @@ pub struct MenuAction {
     pub custom_action: Option<(String, String)>,
 }
 
-/// Открытый попап: либо готовое меню, либо сырой Field (слайдер и т.п.).
+/// Открытый попап: либо готовое меню, либо сырой Field с опциональной Lua-спецификацией для мгновенного обновления.
 pub enum Popup {
     Menu(PopupMenu),
-    Field(Field),
+    Field(Field, Option<(RegistryKey, mlua::RegistryKey)>),
 }
 
 pub struct Runtime {
@@ -31,6 +32,7 @@ pub struct Runtime {
     pub lua: Rc<Lua>,
     pub x11: Rc<X11Backend>,
     pub panel: Panel,
+    pub hotkeys: WidgetHotkeys,
     pub popup: Option<Popup>,
     pub de_settings_open: bool,
     pub tooltip: Option<Tooltip>,
@@ -49,6 +51,16 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub fn rebind_all_hotkeys(&mut self) {
+        self.hotkeys.clear(&self.x11);
+        for idx in 0..self.panel.widgets.len() {
+            let hks = self.panel.widgets[idx].hotkeys();
+            if !hks.is_empty() {
+                self.hotkeys.bind_widget(&self.x11, idx, &hks);
+            }
+        }
+    }
+
     pub fn apply_de_theme_json(&mut self, data: &serde_json::Value) {
         let panel_bg = data.get("panel_bg").and_then(|v| v.as_u64()).unwrap_or(0xFF202020) as u32;
         let panel_fg = data.get("panel_fg").and_then(|v| v.as_u64()).unwrap_or(0xFFFFFFFF) as u32;

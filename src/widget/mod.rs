@@ -1,9 +1,10 @@
 //! Контракт виджета панели.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use mlua::Lua;
+use mlua::{Lua, RegistryKey};
 use nstk::field::Theme;
 use nstk::popup_menu::{PopupMenu, PopupStyle};
 use nstk::Field;
@@ -24,6 +25,7 @@ pub enum WidgetEvent {
     HoverLeave,
     Scroll { x: i32, y: i32, root_x: i32, root_y: i32, dir: i32 },
     Key { ch: char, mods: u16 },
+    Hotkey(String),
     Custom(String),
 }
 
@@ -32,7 +34,7 @@ pub enum EventResult {
     None,
     Handled,
     OpenMenu(PopupMenu),
-    OpenPopup(Field),
+    OpenPopup(Field, Option<(RegistryKey, RegistryKey)>),
     ClosePopup,
     Custom(String),
     Quit,
@@ -50,7 +52,7 @@ impl EventResult {
             self,
             EventResult::Handled
                 | EventResult::OpenMenu(_)
-                | EventResult::OpenPopup(_)
+                | EventResult::OpenPopup(_, _)
                 | EventResult::ClosePopup
                 | EventResult::Custom(_)
         )
@@ -79,6 +81,10 @@ pub trait Widget {
 
     fn layer(&self) -> i32 {
         0
+    }
+
+    fn hotkeys(&self) -> HashMap<String, String> {
+        HashMap::new()
     }
 
     fn set_shared_socket(&mut self, _socket: Option<Rc<RefCell<UnixStreamClient>>>) {}

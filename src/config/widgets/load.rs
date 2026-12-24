@@ -9,7 +9,6 @@ use mlua::{Lua, Table};
 use super::{ParamValue, Side, WidgetEntry, WidgetPrefs, WidgetsConfig};
 
 impl WidgetsConfig {
-    /// Загрузить все виджеты из `dir` в общем `Lua`.
     pub fn load(lua: &Lua, dir: PathBuf) -> Result<Self, std::io::Error> {
         std::fs::create_dir_all(&dir)?;
         let mut entries = Vec::new();
@@ -90,6 +89,18 @@ fn load_one(
     let enabled: bool = t.get("enabled").unwrap_or(true);
     let tooltip_enabled: bool = t.get("tooltip_enabled").unwrap_or(true);
 
+    let mut hotkeys: HashMap<String, String> = HashMap::new();
+    if let Ok(hk_tbl) = t.get::<Table>("hotkeys") {
+        for pair in hk_tbl.pairs::<String, String>() {
+            if let Ok((action, combo)) = pair {
+                let c = combo.trim();
+                if !action.is_empty() && !c.is_empty() {
+                    hotkeys.insert(action, c.to_string());
+                }
+            }
+        }
+    }
+
     let mut params: HashMap<String, ParamValue> = HashMap::new();
     for pair in t.pairs::<String, mlua::Value>() {
         let (k, v) = pair?;
@@ -99,6 +110,7 @@ fn load_one(
             || k == "priority"
             || k == "enabled"
             || k == "tooltip_enabled"
+            || k == "hotkeys"
         {
             continue;
         }
@@ -125,5 +137,6 @@ fn load_one(
         enabled,
         tooltip_enabled,
         params,
+        hotkeys,
     })
 }

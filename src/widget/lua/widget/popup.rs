@@ -3,11 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mlua::{Function, Table, Value};
+use mlua::{Function, Lua, Table, Value};
 
 use nstk::field::{apply_alpha, Invalidate, TextAnchor};
 use nstk::popup_menu::{MenuActionKind, PopupMenu, PopupMenuItem, PopupStyle};
-use nstk::slider::{Orientation, Slider, SliderStyle};
 use nstk::x11::window::WindowType;
 use nstk::{Color, Field, Rect};
 
@@ -16,6 +15,7 @@ use crate::panel::PanelPosition;
 use crate::widget::EventResult;
 
 use super::super::field_lua::apply_table_to_field;
+use super::super::slider_lua::build_slider;
 use super::LuaWidget;
 
 fn corner_radii(position: PanelPosition, round: i32) -> (i32, i32, i32, i32) {
@@ -43,52 +43,12 @@ fn read_radius(
     }
 }
 
-fn add_slider_to_popup(popup: &mut Field, t: &Table) {
-    let x: i32 = t.get("x").unwrap_or(10);
-    let y: i32 = t.get("y").unwrap_or(10);
-    let w: i32 = t.get("w").unwrap_or(220);
-    let h: i32 = t.get("h").unwrap_or(40);
-    let min: f64 = t.get("min").unwrap_or(0.0);
-    let max: f64 = t.get("max").unwrap_or(100.0);
-    let value: f64 = t.get("value").unwrap_or(min);
-    let step: f64 = t.get("step").unwrap_or(1.0);
-    let orient_s: String = t
-        .get("orientation")
-        .unwrap_or_else(|_| "vertical".into());
-    let orientation = if orient_s == "vertical" {
-        Orientation::Vertical
-    } else {
-        Orientation::Horizontal
-    };
-    let fill: Color = match t.get::<u32>("fill") {
-        Ok(c) => Color(c),
-        Err(_) => Color::rgb(0x80, 0x80, 0x80),
-    };
-
-    let mut slider = Slider::new(
-        x, y, w, h, min, max, value, step, orientation,
-        SliderStyle { fill, ..Default::default() },
-    );
-
-    if let Ok(f) = t.get::<Function>("on_change") {
-        let f = Rc::new(RefCell::new(f));
-        slider.set_on_change(move |v| {
-            if let Err(e) = f.borrow().call::<()>(v) {
-                eprintln!("[lua] slider on_change error: {e}");
-            }
-        });
+fn add_slider_to_popup(popup: &mut Field, t: &Table, lua: &Rc<Lua>, state: &Table) {
+    let init_v = t.get::<f64>("value").unwrap_or(0.0);
+    let _ = t.set("_synced_value", init_v);
+    if let Some(slider) = build_slider(t, lua, state) {
+        popup.add_child(slider.into_field());
     }
-
-    if let Ok(f) = t.get::<Function>("on_release") {
-        let f = Rc::new(RefCell::new(f));
-        slider.set_on_release(move |v| {
-            if let Err(e) = f.borrow().call::<()>(v) {
-                eprintln!("[lua] slider on_release error: {e}");
-            }
-        });
-    }
-
-    popup.add_child(slider.into_field());
 }
 
 fn add_input_to_popup(popup: &mut Field, t: &Table) {
@@ -329,7 +289,7 @@ impl LuaWidget {
                     let is_slider = child_t.get::<bool>("__slider").unwrap_or(false);
                     let is_input = child_t.get::<bool>("__input").unwrap_or(false);
                     if is_slider {
-                        add_slider_to_popup(&mut popup, &child_t);
+                        add_slider_to_popup(&mut popup, &child_t, &self.lua, &self.state);
                     } else if is_input {
                         add_input_to_popup(&mut popup, &child_t);
                     } else {
@@ -361,7 +321,15 @@ impl LuaWidget {
                 return EventResult::None;
             }
 
-            return EventResult::OpenPopup(popup);
+            let spec = match (
+                self.lua.create_registry_value(t.clone()),
+                self.lua.create_registry_value(self.state.clone()),
+            ) {
+                (Ok(tk), Ok(sk)) => Some((tk, sk)),
+                _ => None,
+            };
+
+            return EventResult::OpenPopup(popup, spec);
         }
 
         if window_type != "popup_menu" {
