@@ -380,6 +380,7 @@ name = "nspanel"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "libc",
  "mlua",
  "nix",
  "nstk",
