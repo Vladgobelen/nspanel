@@ -141,7 +141,7 @@ impl Config {
         let env = lua.create_table()?;
         let meta = lua.create_table()?;
         meta.set("__index", lua.globals())?;
-        env.set_metatable(Some(meta));
+        env.set_metatable(Some(meta))?;
 
         let chunk = lua.load(path).set_environment(env).into_function()?;
         let table: Table = chunk.call(())?;

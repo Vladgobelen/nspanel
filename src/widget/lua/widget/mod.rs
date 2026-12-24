@@ -99,7 +99,7 @@ impl LuaWidget {
         let env = lua.create_table()?;
         let meta = lua.create_table()?;
         meta.set("__index", lua.globals())?;
-        env.set_metatable(Some(meta));
+        env.set_metatable(Some(meta))?;
 
         let length = Rc::new(Cell::new(None));
         let relayout_dirty = Arc::new(AtomicBool::new(false));

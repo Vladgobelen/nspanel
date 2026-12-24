@@ -27,6 +27,7 @@ pub enum Popup {
 }
 
 pub struct Runtime {
+    #[allow(dead_code)]
     pub lua: Rc<Lua>,
     pub x11: Rc<X11Backend>,
     pub panel: Panel,

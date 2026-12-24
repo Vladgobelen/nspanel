@@ -69,7 +69,7 @@ fn load_one(
     let env = lua.create_table()?;
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
-    env.set_metatable(Some(meta));
+    env.set_metatable(Some(meta))?;
 
     let chunk = lua.load(config_path).set_environment(env).into_function()?;
     let t: Table = chunk.call(())?;
