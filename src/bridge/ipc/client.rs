@@ -1,11 +1,12 @@
 //! Неблокирующий клиент Unix-сокета с автопереподключением и буферизацией входящих фреймов.
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use nix::sys::socket::{recv, MsgFlags};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::sys::socket::{setsockopt, sockopt};
 
 use super::frame::{build_frame, parse_frames};
 
@@ -18,24 +19,9 @@ pub struct UnixStreamClient {
 }
 
 fn configure_client_stream(stream: &UnixStream) {
-    let fd = stream.as_raw_fd();
-    let buf_size: libc::c_int = 1024 * 1024;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            &buf_size as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &buf_size as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
+    let buf_size: usize = 1024 * 1024;
+    let _ = setsockopt(stream, sockopt::SndBuf, &buf_size);
+    let _ = setsockopt(stream, sockopt::RcvBuf, &buf_size);
 }
 
 impl UnixStreamClient {
@@ -52,43 +38,8 @@ impl UnixStreamClient {
         })
     }
 
-    pub fn try_clone(&self) -> io::Result<Self> {
-        let stream = self.stream.try_clone()?;
-        Ok(Self {
-            path: self.path.clone(),
-            stream,
-            read_buf: Vec::new(),
-            disconnected: self.disconnected,
-        })
-    }
-
-    pub fn raw_fd(&self) -> RawFd {
-        self.stream.as_raw_fd()
-    }
-
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.stream.as_raw_fd()
-    }
-
     pub fn is_disconnected(&self) -> bool {
         self.disconnected
-    }
-
-    /// `Ok(0)` — EOF, `Ok(n>0)` — есть данные, `WouldBlock` — нет данных.
-    pub fn peek(&mut self) -> io::Result<usize> {
-        let mut buf = [0u8; 1];
-        match recv(self.stream.as_raw_fd(), &mut buf, MsgFlags::MSG_PEEK) {
-            Ok(0) => {
-                self.disconnected = true;
-                Ok(0)
-            }
-            Ok(n) => Ok(n),
-            Err(nix::errno::Errno::EAGAIN) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            Err(e) => {
-                self.disconnected = true;
-                Err(io::Error::from_raw_os_error(e as i32))
-            }
-        }
     }
 
     /// Переустановить соединение прямо сейчас и запросить актуальное состояние окон.
@@ -118,13 +69,11 @@ impl UnixStreamClient {
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let mut pfd = libc::pollfd {
-                        fd: self.stream.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
-                    if rc <= 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                    let mut pfds = [PollFd::new(self.stream.as_fd(), PollFlags::POLLOUT)];
+                    let timeout = PollTimeout::from(100u16);
+                    let rc = poll(&mut pfds, timeout).unwrap_or(-1);
+                    let rev = pfds[0].revents().unwrap_or(PollFlags::empty());
+                    if rc <= 0 || rev.intersects(PollFlags::POLLERR | PollFlags::POLLHUP) {
                         self.disconnected = true;
                         return Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
@@ -191,5 +140,11 @@ impl UnixStreamClient {
 impl AsRawFd for UnixStreamClient {
     fn as_raw_fd(&self) -> RawFd {
         self.stream.as_raw_fd()
+    }
+}
+
+impl AsFd for UnixStreamClient {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.stream.as_fd()
     }
 }

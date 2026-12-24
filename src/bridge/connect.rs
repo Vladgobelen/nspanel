@@ -1,10 +1,8 @@
-//! Соединения панели с nsbridge.
-//!
-//! Найти сокет, подключить к нему каждый виджет панели, разослать
-//! стартовый `{"type":"request"}`.
+//! Одно общее соединение панели с nsbridge.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bridge::ipc::{build_frame, UnixStreamClient};
@@ -19,75 +17,33 @@ pub fn socket_path() -> PathBuf {
     PathBuf::from(format!("/run/user/{}/nsbridge.sock", uid))
 }
 
-/// Пересоздать все соединения с nsbridge и разослать стартовый запрос.
-///
-/// Возвращает `true`, если удалось подключить хотя бы один виджет.
-pub fn recreate_bridge_connections(
+/// Установить одно общее соединение с nsbridge, раздать его всем виджетам
+/// и отправить один стартовый `{"type":"request"}`.
+pub fn connect_bridge(
     panel: &mut Panel,
-    sockets: &mut HashMap<String, UnixStreamClient>,
     bridge_path: &Path,
-) -> bool {
-    eprintln!("[nspanel] recreating bridge connections...");
-    sockets.clear();
+) -> Option<Rc<RefCell<UnixStreamClient>>> {
+    let mut client = UnixStreamClient::connect(bridge_path).ok()?;
 
-    let mut any_connected = false;
-    let ids = panel.widget_ids();
-    for id in &ids {
-        let mut client = match UnixStreamClient::connect(bridge_path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-
-        let clone = match client.try_clone() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[nspanel] widget '{}' try_clone failed: {e}", id);
-                continue;
-            }
-        };
-
-        panel.set_socket_for(id, clone);
-
-        let frame = match build_frame(br#"{"type":"request"}"#) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("[nspanel] widget '{}' build_frame failed: {e}", id);
-                continue;
-            }
-        };
-        if let Err(e) = client.write_all(&frame) {
-            eprintln!("[nspanel] widget '{}' send request failed: {e}", id);
-            continue;
-        }
-
-        sockets.insert(id.clone(), client);
-        any_connected = true;
+    let frame = build_frame(br#"{"type":"request"}"#).ok()?;
+    if let Err(e) = client.write_all(&frame) {
+        eprintln!("[nspanel] bridge initial request failed: {e}");
+        return None;
     }
 
-    if any_connected {
-        eprintln!(
-            "[nspanel] bridge recreated: {}/{} connected",
-            sockets.len(),
-            ids.len()
-        );
-    } else {
-        eprintln!("[nspanel] bridge recreate failed: no connections (nsbridge down?)");
-    }
-
-    any_connected
+    let shared = Rc::new(RefCell::new(client));
+    panel.set_shared_socket(Some(Rc::clone(&shared)));
+    eprintln!("[nspanel] connected to nsbridge (1 shared socket)");
+    Some(shared)
 }
 
-/// Стартовое подключение. Возвращает `reconnect_at` (или `None`, если
-/// подключились).
+/// Стартовое подключение.
 pub fn initial_connect(
     panel: &mut Panel,
-    sockets: &mut HashMap<String, UnixStreamClient>,
     bridge_path: &Path,
-) -> Option<Instant> {
-    let connected = recreate_bridge_connections(panel, sockets, bridge_path);
-    if connected {
-        None
-    } else {
-        Some(Instant::now() + RECONNECT_DELAY)
+) -> (Option<Rc<RefCell<UnixStreamClient>>>, Option<Instant>) {
+    match connect_bridge(panel, bridge_path) {
+        Some(sock) => (Some(sock), None),
+        None => (None, Some(Instant::now() + RECONNECT_DELAY)),
     }
 }

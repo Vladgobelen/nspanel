@@ -1,4 +1,4 @@
-//! `LuaWidget`: модель Lua-виджета.
+//! `LuaWidget`: модель Lua-виджета с изолированным `_ENV` в общем `Rc<Lua>`.
 
 pub mod adapter;
 pub mod events;
@@ -6,74 +6,130 @@ pub mod popup;
 pub mod render;
 pub mod size;
 pub mod socket;
-pub mod timer;
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use mlua::{Lua, Table};
+use mlua::{Lua, Table, Value};
 
 use nstk::field::Theme;
-use nstk::img::ImageLoader;
+use nstk::popup_menu::{MenuActionKind, PopupMenu, PopupMenuItem, PopupStyle};
 use nstk::x11::X11Backend;
-use nstk::{Field, Timer};
+use nstk::Field;
 
 use crate::app::runtime::MenuAction;
 use crate::bridge::ipc::UnixStreamClient;
+use crate::config::widgets::save::save_config_str;
+use crate::config::widgets::{ParamValue, WidgetEntry};
 use crate::panel::PanelPosition;
+use crate::widget::EventResult;
 
-use super::api;
-use super::field_lua::install as install_field;
-use super::image::LuaImage;
-use super::json;
+use super::size::LuaSize;
+use super::socket::LuaSocket;
 
 pub struct LuaWidget {
     pub id: String,
+    pub config_path: PathBuf,
+    pub widget_dir: PathBuf,
+    pub icon_mode: String,
+    pub last_panel_bg: u32,
     pub lua: Rc<Lua>,
+    pub env: Table,
     pub api: Table,
     pub state: Table,
     pub socket: Option<Rc<RefCell<UnixStreamClient>>>,
+    pub incoming_frames: Rc<RefCell<Vec<Vec<u8>>>>,
     pub length: Rc<Cell<Option<u32>>>,
     pub relayout_dirty: Arc<AtomicBool>,
     pub tooltip_enabled: bool,
     pub errors: u32,
     pub disabled: bool,
-    pub timer: Option<Timer>,
     pub x11: Rc<X11Backend>,
     pub panel_position: PanelPosition,
     pub menu_action: Rc<RefCell<MenuAction>>,
-    pub image_loader: Arc<ImageLoader>,
+    pub popup_style: PopupStyle,
+}
+
+fn is_dark_argb(argb: u32) -> bool {
+    let r = ((argb >> 16) & 0xFF) as f32;
+    let g = ((argb >> 8) & 0xFF) as f32;
+    let b = (argb & 0xFF) as f32;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    luma < 128.0
+}
+
+fn resolve_widget_icon(dir: &Path, mode: &str, is_dark_panel: bool) -> Option<PathBuf> {
+    let use_dark = match mode {
+        "dark" => true,
+        "light" => false,
+        _ => is_dark_panel,
+    };
+    let themed = if use_dark {
+        dir.join("icon_dark.png")
+    } else {
+        dir.join("icon_light.png")
+    };
+    if themed.is_file() {
+        return Some(themed);
+    }
+    let fallback = dir.join("icon.png");
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    None
 }
 
 impl LuaWidget {
     pub fn load(
-        id: String,
-        path: &Path,
-        tooltip_enabled: bool,
-        _theme: &Theme,
+        lua: Rc<Lua>,
+        entry: &WidgetEntry,
+        theme: &Theme,
         x11: Rc<X11Backend>,
         panel_position: PanelPosition,
         menu_action: Rc<RefCell<MenuAction>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let lua = Rc::new(Lua::new());
-        let globals = lua.globals();
+        let path = entry
+            .widget_path
+            .as_deref()
+            .ok_or("missing widget.lua path")?;
 
-        api::install(&lua, &globals)?;
-        json::install(&lua, &globals)?;
-        install_field(&lua, &globals)?;
+        let env = lua.create_table()?;
+        let meta = lua.create_table()?;
+        meta.set("__index", lua.globals())?;
+        env.set_metatable(Some(meta));
 
-        let image_loader = nstk::img::global();
-        let _ = globals.set(
-            "img",
-            LuaImage {
-                loader: Arc::clone(&image_loader),
+        let length = Rc::new(Cell::new(None));
+        let relayout_dirty = Arc::new(AtomicBool::new(false));
+        let incoming_frames = Rc::new(RefCell::new(Vec::new()));
+
+        env.set(
+            "size",
+            LuaSize {
+                length: Rc::clone(&length),
+                dirty: Arc::clone(&relayout_dirty),
+                widget_id: entry.id.clone(),
             },
-        );
+        )?;
+        env.set("socket", Value::Nil)?;
 
-        let chunk = lua.load(path).into_function()?;
+        let widget_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let icon_mode = match entry.params.get("icon_mode") {
+            Some(ParamValue::Str(s)) if s == "dark" || s == "light" || s == "auto" => s.clone(),
+            _ => "auto".to_string(),
+        };
+
+        let chunk = lua
+            .load(path)
+            .set_name(&entry.id)
+            .set_environment(env.clone())
+            .into_function()?;
         let api: Table = chunk.call(())?;
         let state = lua.create_table()?;
 
@@ -84,30 +140,180 @@ impl LuaWidget {
             PanelPosition::Right => "right",
         };
         state.set("panel_position", pos_str)?;
+        state.set("widget_dir", widget_dir.to_string_lossy().as_ref())?;
 
-        let mut widget = Self {
-            id,
+        if let Ok(init_theme) = lua.create_table() {
+            let _ = init_theme.set("panel_bg", theme.bg.0);
+            let _ = init_theme.set("panel_fg", theme.fg.0);
+            let _ = state.set("theme", init_theme);
+        }
+
+        let widget = Self {
+            id: entry.id.clone(),
+            config_path: entry.config_path.clone(),
+            widget_dir,
+            icon_mode,
+            last_panel_bg: theme.bg.0,
             lua,
+            env,
             api,
             state,
             socket: None,
-            length: Rc::new(Cell::new(None)),
-            relayout_dirty: Arc::new(AtomicBool::new(false)),
-            tooltip_enabled,
+            incoming_frames,
+            length,
+            relayout_dirty,
+            tooltip_enabled: entry.tooltip_enabled,
             errors: 0,
             disabled: false,
-            timer: None,
             x11,
             panel_position,
             menu_action,
-            image_loader,
+            popup_style: PopupStyle::default(),
         };
+        widget.sync_widget_icon();
         widget.sync_length_from_api();
-        widget.setup_timer();
         Ok(widget)
     }
 
-    pub(crate) fn sync_screen_coords(&self, field: &Field, root_x: i32, root_y: i32, local_x: i32, local_y: i32) {
+    pub fn update_env_socket(&self) {
+        if let Some(ref s) = self.socket {
+            let _ = self.env.set(
+                "socket",
+                LuaSocket {
+                    widget_id: self.id.clone(),
+                    stream: Rc::clone(s),
+                    incoming: Rc::clone(&self.incoming_frames),
+                },
+            );
+        } else {
+            let _ = self.env.set("socket", Value::Nil);
+        }
+    }
+
+    pub fn has_themed_icons(&self) -> bool {
+        self.widget_dir.join("icon_dark.png").is_file()
+            || self.widget_dir.join("icon_light.png").is_file()
+    }
+
+    pub fn sync_widget_icon(&self) {
+        let dark = is_dark_argb(self.last_panel_bg);
+        let _ = self.state.set("is_dark_theme", dark);
+        let _ = self.state.set("icon_mode", self.icon_mode.as_str());
+        match resolve_widget_icon(&self.widget_dir, &self.icon_mode, dark) {
+            Some(p) => {
+                let _ = self.state.set("widget_icon", p.to_string_lossy().as_ref());
+            }
+            None => {
+                let _ = self.state.set("widget_icon", Value::Nil);
+            }
+        }
+    }
+
+    pub fn set_icon_mode(&mut self, mode: &str, field: &mut Field) {
+        let normalized = match mode {
+            "dark" => "dark",
+            "light" => "light",
+            _ => "auto",
+        };
+        self.icon_mode = normalized.to_string();
+        let _ = save_config_str(&self.config_path, "icon_mode", normalized);
+        self.sync_widget_icon();
+        self.render_field(field);
+    }
+
+    pub fn open_icon_theme_menu(&self, root_x: i32, root_y: i32) -> EventResult {
+        if !self.has_themed_icons() {
+            return EventResult::None;
+        }
+        let m_auto = if self.icon_mode == "auto" { "✓ " } else { "   " };
+        let m_dark = if self.icon_mode == "dark" { "✓ " } else { "   " };
+        let m_light = if self.icon_mode == "light" { "✓ " } else { "   " };
+
+        let items = vec![
+            PopupMenuItem::new(
+                format!("{m_auto}Иконка: Авто"),
+                MenuActionKind::Custom(format!("{}:icon_mode:auto", self.id)),
+            ),
+            PopupMenuItem::new(
+                format!("{m_dark}Иконка: Тёмная тема"),
+                MenuActionKind::Custom(format!("{}:icon_mode:dark", self.id)),
+            ),
+            PopupMenuItem::new(
+                format!("{m_light}Иконка: Светлая тема"),
+                MenuActionKind::Custom(format!("{}:icon_mode:light", self.id)),
+            ),
+        ];
+
+        let ma = Rc::clone(&self.menu_action);
+        let mut menu = PopupMenu::new(items)
+            .with_style(self.popup_style)
+            .with_executor(move |act| {
+                if let MenuActionKind::Custom(rest) = act {
+                    if let Some((wid, msg)) = rest.split_once(':') {
+                        ma.borrow_mut().custom_action = Some((wid.to_string(), msg.to_string()));
+                    }
+                }
+            });
+
+        let (sw, sh) = self.x11.screen_size();
+        let screen_rect = nstk::Rect::new(0, 0, sw as i32, sh as i32);
+        if menu.open(Rc::clone(&self.x11), root_x, root_y, screen_rect).is_ok() {
+            EventResult::OpenMenu(menu)
+        } else {
+            EventResult::None
+        }
+    }
+
+    pub fn apply_de_theme(
+        &mut self,
+        theme_json: &serde_json::Value,
+        popup_style: PopupStyle,
+        field: &mut Field,
+    ) {
+        self.popup_style = popup_style;
+
+        if let Ok(tbl) = self.lua.create_table() {
+            if let Some(obj) = theme_json.as_object() {
+                if let Some(p) = obj.get("panel_bg").and_then(|v| v.as_u64()) {
+                    self.last_panel_bg = p as u32;
+                } else if let Some(b) = obj.get("button_bg").and_then(|v| v.as_u64()) {
+                    self.last_panel_bg = b as u32;
+                }
+
+                for (k, v) in obj {
+                    match v {
+                        serde_json::Value::Bool(b) => {
+                            let _ = tbl.set(k.as_str(), *b);
+                        }
+                        serde_json::Value::Number(n) => {
+                            if let Some(u) = n.as_u64() {
+                                let _ = tbl.set(k.as_str(), u as u32);
+                            } else if let Some(i) = n.as_i64() {
+                                let _ = tbl.set(k.as_str(), i);
+                            }
+                        }
+                        serde_json::Value::String(s) => {
+                            let _ = tbl.set(k.as_str(), s.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let _ = self.state.set("theme", tbl);
+        }
+
+        self.sync_widget_icon();
+        self.render_field(field);
+    }
+
+    pub(crate) fn sync_screen_coords(
+        &self,
+        field: &Field,
+        root_x: i32,
+        root_y: i32,
+        local_x: i32,
+        local_y: i32,
+    ) {
         let (sw, sh) = self.x11.screen_size();
         let wx = root_x - local_x;
         let wy = root_y - local_y;
@@ -124,6 +330,7 @@ impl LuaWidget {
         if self.errors >= 3 && !self.disabled {
             self.disabled = true;
             self.socket = None;
+            self.update_env_socket();
             eprintln!(
                 "[lua] widget '{}' disabled after {} errors",
                 self.id, self.errors

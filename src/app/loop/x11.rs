@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use nstk::field::Invalidate;
 use nstk::geometry::Rect;
-use nstk::{PopupPlacement, Tooltip, TooltipStyle};
+use nstk::{PopupPlacement, Tooltip};
+use x11rb::protocol::xproto::MotionNotifyEvent;
 use x11rb::protocol::Event;
 
 use crate::app::runtime::{Popup, Runtime};
@@ -16,6 +17,7 @@ use super::popup::{close_popup_cleanly, handle_popup_event};
 use super::widget_drag::handle_widget_drag;
 
 pub fn hide_tooltip(rt: &mut Runtime) {
+    rt.tooltip_target = None;
     if let Some(tt) = rt.tooltip.as_mut() {
         tt.hide();
     }
@@ -41,16 +43,6 @@ fn update_tooltip_at(rt: &mut Runtime, root_x: i32, root_y: i32) {
     };
 
     let (wlx, wly) = rt.panel.local_at(idx, lx, ly);
-    let Some(lines) = rt.panel.widgets[idx].tooltip(wlx, wly) else {
-        hide_tooltip(rt);
-        return;
-    };
-    if lines.is_empty() {
-        hide_tooltip(rt);
-        return;
-    }
-
-    // Якорь — конкретный дочерний элемент виджета (иконка на таскбаре) или сам виджет
     let widget_field = &rt.panel.panel_field().children[idx];
     let mut anchor = Rect::new(
         area.x + widget_field.x,
@@ -70,6 +62,26 @@ fn update_tooltip_at(rt: &mut Runtime, root_x: i32, root_y: i32) {
         }
     }
 
+    // Триггер: не пересчитываем и не дёргаем Lua/X11, пока курсор остаётся на том же элементе
+    let target = (idx, anchor);
+    if rt.tooltip_target == Some(target) {
+        return;
+    }
+    rt.tooltip_target = Some(target);
+
+    let Some(lines) = rt.panel.widgets[idx].tooltip(wlx, wly) else {
+        if let Some(tt) = rt.tooltip.as_mut() {
+            tt.hide();
+        }
+        return;
+    };
+    if lines.is_empty() {
+        if let Some(tt) = rt.tooltip.as_mut() {
+            tt.hide();
+        }
+        return;
+    }
+
     let placement = match rt.panel.position {
         PanelPosition::Top => PopupPlacement::Bottom,
         PanelPosition::Bottom => PopupPlacement::Top,
@@ -78,14 +90,24 @@ fn update_tooltip_at(rt: &mut Runtime, root_x: i32, root_y: i32) {
     };
 
     if rt.tooltip.is_none() {
-        let Ok(tt) = Tooltip::new(Rc::clone(&rt.x11), TooltipStyle::default()) else {
+        let Ok(tt) = Tooltip::new(Rc::clone(&rt.x11), rt.tooltip_style) else {
             return;
         };
         rt.tooltip = Some(tt);
     }
 
     if let Some(tt) = rt.tooltip.as_mut() {
+        tt.set_style(rt.tooltip_style);
         let _ = tt.show_near(anchor, placement, 4, lines.join("\n"), &rt.theme);
+    }
+}
+
+fn flush_pending_motion(rt: &mut Runtime, pending: &mut Option<MotionNotifyEvent>) {
+    if let Some(e) = pending.take() {
+        let mx = e.root_x as i32;
+        let my = e.root_y as i32;
+        dispatch_to_widgets(rt, &Event::MotionNotify(e));
+        update_tooltip_at(rt, mx, my);
     }
 }
 
@@ -93,40 +115,40 @@ pub fn handle_x11_events(
     rt: &mut Runtime,
     dragging_panel: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut pending_motion: Option<MotionNotifyEvent> = None;
+
     while let Some(ev) = rt.x11.poll_event()? {
-        if let Event::ButtonPress(e) = &ev {
+        if let Event::ButtonPress(_) = &ev {
             hide_tooltip(rt);
-            eprintln!(
-                "[CLICK-TRACE:1-PANEL-X11] ButtonPress btn={} win=0x{:x} root=({},{}) local=({},{}) popup_open={} widgets_locked={}",
-                e.detail, e.event, e.root_x, e.root_y, e.event_x, e.event_y, rt.popup.is_some(), rt.widgets_locked
-            );
         }
 
-        // 1. Всплывающие окна (PopupMenu / Popup Field).
         if handle_popup_event(rt, &ev) {
             continue;
         }
 
-        // 2. Перетаскивание виджетов вдоль панели.
         if handle_widget_drag(rt, &ev) {
             continue;
         }
 
-        // 3. Перетаскивание самой Dock-панели к краям экрана.
         if handle_panel_drag(rt, &ev, dragging_panel) {
             continue;
         }
 
-        // 4. Обычные события — виджетам через Panel::dispatch.
+        // Коалесинг подряд идущих MotionNotify в одной пачке событий X11
+        if let Event::MotionNotify(e) = ev {
+            if Some(e.event) == rt.panel.root.window_id() {
+                pending_motion = Some(e);
+                continue;
+            }
+            flush_pending_motion(rt, &mut pending_motion);
+            dispatch_to_widgets(rt, &Event::MotionNotify(e));
+            continue;
+        }
+
+        flush_pending_motion(rt, &mut pending_motion);
         dispatch_to_widgets(rt, &ev);
 
-        // 5. Обновление / скрытие тултипа при движении мыши.
         match &ev {
-            Event::MotionNotify(e) => {
-                if Some(e.event) == rt.panel.root.window_id() {
-                    update_tooltip_at(rt, e.root_x as i32, e.root_y as i32);
-                }
-            }
             Event::LeaveNotify(e) => {
                 if Some(e.event) == rt.panel.root.window_id() {
                     hide_tooltip(rt);
@@ -143,16 +165,18 @@ pub fn handle_x11_events(
             _ => {}
         }
 
-        // 6. Expose / Configure для root.
         handle_root_window_events(rt, &ev, *dragging_panel);
-
-        if rt.panel.is_dirty() {
-            let rect = Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
-            rt.panel.root.layout(rect);
-            rt.panel.render(&rt.theme);
-            rt.panel.root.clear_dirty();
-        }
     }
+
+    flush_pending_motion(rt, &mut pending_motion);
+
+    if rt.panel.is_dirty() {
+        let rect = Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
+        rt.panel.root.layout(rect);
+        rt.panel.render(&rt.theme);
+        rt.panel.root.clear_dirty();
+    }
+
     Ok(())
 }
 
@@ -204,6 +228,7 @@ fn dispatch_to_widgets(rt: &mut Runtime, ev: &Event) {
             EventResult::Quit => std::process::exit(0),
             r if r.needs_render() => {
                 rt.panel.render(&rt.theme);
+                rt.panel.root.clear_dirty();
             }
             _ => {}
         }

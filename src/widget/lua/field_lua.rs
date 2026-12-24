@@ -40,6 +40,9 @@ pub fn apply_table_to_field(
     if let Ok(Some(v)) = t.get::<Option<bool>>("visible") {
         field.set_visible(v);
     }
+    if let Ok(Some(c)) = t.get::<Option<bool>>("closes_popup") {
+        field.set_closes_popup(c);
+    }
     if let Ok(layer) = t.get::<i32>("layer") {
         field.set_layer(layer.clamp(0, 255) as u8);
     }

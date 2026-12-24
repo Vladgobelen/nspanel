@@ -9,6 +9,7 @@ use crate::widget::{EventResult, WidgetEvent};
 use super::keys::keycode_to_char_simple;
 
 pub fn close_popup_cleanly(rt: &mut Runtime) {
+    rt.de_settings_open = false;
     if let Some(popup) = rt.popup.take() {
         match popup {
             Popup::Menu(mut m) => m.close(),
@@ -26,6 +27,16 @@ pub fn handle_popup_event(rt: &mut Runtime, ev: &Event) -> bool {
         return false;
     }
 
+    if let Event::ButtonRelease(_) = ev {
+        if let Some(Popup::Field(p)) = rt.popup.as_ref() {
+            if p.grab_pointer {
+                if let Some(id) = p.window_id() {
+                    let _ = rt.x11.grab_pointer(id);
+                }
+            }
+        }
+    }
+
     if let Event::ButtonPress(e) = ev {
         let rx = e.root_x as i32;
         let ry = e.root_y as i32;
@@ -39,15 +50,12 @@ pub fn handle_popup_event(rt: &mut Runtime, ev: &Event) -> bool {
         };
         if !inside {
             let on_panel = rt.panel.area().contains(rx, ry);
-            eprintln!(
-                "[CLICK-TRACE:1b-POPUP] closing popup (click outside), on_panel={}",
-                on_panel
-            );
             close_popup_cleanly(rt);
             apply_menu_action(rt);
             if !on_panel {
                 return true;
             }
+            return false;
         }
     }
 
@@ -81,8 +89,16 @@ pub fn handle_popup_event(rt: &mut Runtime, ev: &Event) -> bool {
                         let (ax, ay) = (e.root_x as i32, e.root_y as i32);
                         let (lx, ly) = (ax - p.x, ay - p.y);
                         let is_drag = p.handle_press(lx, ly, e.detail);
-                        if !is_drag && p.handle_click(lx, ly, e.detail) && !p.grab_pointer {
-                            closed = true;
+                        if !is_drag {
+                            let (hit, should_close) = p.handle_click_with_close(lx, ly, e.detail);
+                            if hit {
+                                p.invalidate(Invalidate::Recursive);
+                                p.render(&rt.theme);
+                                p.clear_dirty();
+                            }
+                            if should_close || !p.visible {
+                                closed = true;
+                            }
                         }
                     }
                     Event::MotionNotify(e) => {
@@ -115,15 +131,10 @@ pub fn handle_popup_event(rt: &mut Runtime, ev: &Event) -> bool {
                     _ => {}
                 }
                 handled = true;
-            } else if !p.grab_pointer {
-                if let Event::LeaveNotify(e) = ev {
-                    if Some(e.event) == pid {
-                        let rx = e.root_x as i32;
-                        let ry = e.root_y as i32;
-                        if !rt.panel.area().contains(rx, ry) {
-                            closed = true;
-                        }
-                    }
+            } else if let Event::LeaveNotify(e) = ev {
+                if Some(e.event) == pid {
+                    p.handle_hover(-1, -1);
+                    handled = true;
                 }
             }
         }
@@ -169,6 +180,7 @@ pub fn apply_menu_action(rt: &mut Runtime) {
     };
 
     if let Some((wid, msg)) = custom {
+        let is_de_settings = wid == "0" && msg == "open_de_settings";
         if let Some(idx) = rt.panel.index_of(&wid) {
             let res = rt.panel.dispatch_to(idx, WidgetEvent::Custom(msg), &rt.theme);
             match res {
@@ -178,6 +190,7 @@ pub fn apply_menu_action(rt: &mut Runtime) {
                 }
                 EventResult::OpenPopup(field) => {
                     close_popup_cleanly(rt);
+                    rt.de_settings_open = is_de_settings;
                     rt.popup = Some(Popup::Field(field));
                 }
                 EventResult::ClosePopup => {

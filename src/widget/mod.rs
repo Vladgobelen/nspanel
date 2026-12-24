@@ -3,16 +3,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use mlua::Lua;
 use nstk::field::Theme;
-use nstk::popup_menu::PopupMenu;
-use nstk::{Field, Timer};
+use nstk::popup_menu::{PopupMenu, PopupStyle};
+use nstk::Field;
 
 use crate::app::runtime::MenuAction;
+use crate::bridge::ipc::UnixStreamClient;
 use crate::panel::PanelPosition;
 
 pub mod lua;
 pub use lua::LuaWidget;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum WidgetEvent {
     Click { x: i32, y: i32, root_x: i32, root_y: i32, button: u8 },
@@ -22,10 +25,9 @@ pub enum WidgetEvent {
     Scroll { x: i32, y: i32, root_x: i32, root_y: i32, dir: i32 },
     Key { ch: char, mods: u16 },
     Custom(String),
-    SocketReady,
-    Timer,
 }
 
+#[allow(dead_code)]
 pub enum EventResult {
     None,
     Handled,
@@ -55,6 +57,7 @@ impl EventResult {
     }
 }
 
+#[allow(dead_code)]
 pub trait Widget {
     fn id(&self) -> &str;
     fn render(&mut self, field: &mut Field, theme: &Theme);
@@ -78,11 +81,19 @@ pub trait Widget {
         0
     }
 
-    fn take_timer(&mut self) -> Option<Timer> {
-        None
+    fn set_shared_socket(&mut self, _socket: Option<Rc<RefCell<UnixStreamClient>>>) {}
+
+    fn set_de_theme(
+        &mut self,
+        _theme_json: &serde_json::Value,
+        _popup_style: PopupStyle,
+        _field: &mut Field,
+    ) {
     }
 
-    fn set_socket(&mut self, _socket: crate::bridge::ipc::UnixStreamClient) {}
+    fn on_socket_frames(&mut self, _field: &mut Field, _frames: &[Vec<u8>]) -> bool {
+        false
+    }
 
     fn take_pending_action(&mut self) -> Option<String> {
         None
@@ -94,6 +105,7 @@ pub trait Widget {
 }
 
 pub fn create(
+    lua: Rc<Lua>,
     entry: &crate::config::widgets::WidgetEntry,
     theme: &Theme,
     x11: Rc<nstk::X11Backend>,
@@ -104,22 +116,11 @@ pub fn create(
         eprintln!("[widgets] '{}' disabled in config, skipping", entry.id);
         return None;
     }
-    let widget_path = match &entry.widget_path {
-        Some(p) => p,
-        None => {
-            eprintln!("[widgets] '{}' has no widget.lua, skipping", entry.id);
-            return None;
-        }
-    };
-    match LuaWidget::load(
-        entry.id.clone(),
-        widget_path,
-        entry.tooltip_enabled,
-        theme,
-        x11,
-        panel_position,
-        menu_action,
-    ) {
+    if entry.widget_path.is_none() {
+        eprintln!("[widgets] '{}' has no widget.lua, skipping", entry.id);
+        return None;
+    }
+    match LuaWidget::load(lua, entry, theme, x11, panel_position, menu_action) {
         Ok(w) => {
             eprintln!("[widgets] loaded Lua widget '{}'", entry.id);
             Some(Box::new(w))

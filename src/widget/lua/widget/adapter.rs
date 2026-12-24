@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use nstk::field::Theme;
-use nstk::{Field, Timer};
+use nstk::popup_menu::PopupStyle;
+use nstk::Field;
 
 use crate::bridge::ipc::UnixStreamClient;
 use crate::panel::PanelPosition;
@@ -27,19 +28,18 @@ impl Widget for LuaWidget {
 
     fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult {
         if self.disabled {
-            eprintln!("[CLICK-TRACE:2-WIDGET] widget='{}' DISABLED", self.id);
             return EventResult::None;
         }
         match ev {
             WidgetEvent::Click { x, y, button, root_x, root_y } => {
                 self.sync_screen_coords(field, root_x, root_y, x, y);
-                eprintln!(
-                    "[CLICK-TRACE:2-WIDGET] widget='{}' Click local=({},{}) root=({},{}) field_rect=({},{},{},{}) children={} btn={}",
-                    self.id, x, y, root_x, root_y, field.x, field.y, field.w, field.h, field.child_count(), button
-                );
 
                 if button == 3 {
-                    return self.open_popup_lua("right_click", field, x, y, root_x, root_y);
+                    let res = self.open_popup_lua("right_click", field, x, y, root_x, root_y);
+                    if !matches!(res, EventResult::None) {
+                        return res;
+                    }
+                    return self.open_icon_theme_menu(root_x, root_y);
                 }
 
                 if button == 1 {
@@ -48,15 +48,7 @@ impl Widget for LuaWidget {
                         return res;
                     }
 
-                    self.install_size();
-                    self.install_socket();
-
-                    let hit = field.handle_click(x, y, button);
-                    eprintln!(
-                        "[CLICK-TRACE:2b-WIDGET] widget='{}' field.handle_click({}, {}, {}) -> {}",
-                        self.id, x, y, button, hit
-                    );
-                    if hit {
+                    if field.handle_click(x, y, button) {
                         return EventResult::Handled;
                     }
                 }
@@ -71,17 +63,6 @@ impl Widget for LuaWidget {
             WidgetEvent::HoverLeave => self.on_hover_lua(field, -1, -1),
             WidgetEvent::Scroll { x, y, dir, .. } => self.on_scroll_lua(field, x, y, dir),
             WidgetEvent::Key { .. } => EventResult::None,
-            WidgetEvent::SocketReady => {
-                self.on_socket_ready_lua(field);
-                EventResult::Handled
-            }
-            WidgetEvent::Timer => {
-                if self.update_lua(field) {
-                    EventResult::Handled
-                } else {
-                    EventResult::None
-                }
-            }
             WidgetEvent::Custom(msg) => self.on_custom_action_lua(field, &msg),
         }
     }
@@ -100,13 +81,22 @@ impl Widget for LuaWidget {
         self.api.get::<i32>("layer").unwrap_or(0)
     }
 
-    fn take_timer(&mut self) -> Option<Timer> {
-        self.timer.take()
+    fn set_shared_socket(&mut self, socket: Option<Rc<RefCell<UnixStreamClient>>>) {
+        self.socket = socket;
+        self.update_env_socket();
     }
 
-    fn set_socket(&mut self, socket: UnixStreamClient) {
-        self.socket = Some(Rc::new(RefCell::new(socket)));
-        self.install_socket();
+    fn set_de_theme(
+        &mut self,
+        theme_json: &serde_json::Value,
+        popup_style: PopupStyle,
+        field: &mut Field,
+    ) {
+        self.apply_de_theme(theme_json, popup_style, field);
+    }
+
+    fn on_socket_frames(&mut self, field: &mut Field, frames: &[Vec<u8>]) -> bool {
+        self.on_socket_frames_lua(field, frames)
     }
 
     fn set_locked_state(&mut self, panel_locked: bool, widgets_locked: bool) {

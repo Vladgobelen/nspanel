@@ -1,43 +1,32 @@
-//! Связь с `nsbridge` по Unix-сокету (`install_socket`, `on_socket_ready_lua`).
+//! Связь с `nsbridge` через общий сокет панели.
 
-use std::rc::Rc;
-
-use mlua::{Function, Value};
+use mlua::Function;
 
 use nstk::Field;
 
-use super::super::socket::LuaSocket;
 use super::LuaWidget;
 
 impl LuaWidget {
-    pub(super) fn install_socket(&self) {
-        let globals = self.lua.globals();
-        if let Some(ref s) = self.socket {
-            let _ = globals.set(
-                "socket",
-                LuaSocket {
-                    widget_id: self.id.clone(),
-                    stream: Rc::clone(s),
-                },
-            );
-        } else {
-            let _ = globals.set("socket", Value::Nil);
+    pub(super) fn on_socket_frames_lua(&mut self, field: &mut Field, frames: &[Vec<u8>]) -> bool {
+        if self.disabled {
+            return false;
         }
-    }
-
-    pub(super) fn on_socket_ready_lua(&mut self, field: &mut Field) {
-        self.install_size();
-        self.install_socket();
-        let f = match self.api.get::<Function>("on_socket_ready") {
-            Ok(f) => f,
-            Err(_) => return,
+        let Ok(f) = self.api.get::<Function>("on_socket_ready") else {
+            return false;
         };
-        if let Err(e) = f.call::<()>(&self.state) {
+
+        *self.incoming_frames.borrow_mut() = frames.to_vec();
+
+        let res = f.call::<()>(&self.state);
+        self.incoming_frames.borrow_mut().clear();
+
+        if let Err(e) = res {
             eprintln!("[lua] on_socket_ready error ({}): {e}", self.id);
             self.mark_error();
-            return;
+            return false;
         }
         self.mark_ok();
         self.render_field(field);
+        true
     }
 }

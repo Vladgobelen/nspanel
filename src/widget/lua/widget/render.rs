@@ -12,8 +12,6 @@ impl LuaWidget {
         if self.disabled {
             return;
         }
-        self.install_size();
-        self.install_socket();
 
         let render = match self.api.get::<Function>("render") {
             Ok(f) => f,
@@ -51,5 +49,6 @@ impl LuaWidget {
                 field.set_position(x, y);
             }
         }
+        let _ = self.lua.gc_step();
     }
 }

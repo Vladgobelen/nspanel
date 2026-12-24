@@ -54,7 +54,7 @@ fn add_slider_to_popup(popup: &mut Field, t: &Table) {
     let step: f64 = t.get("step").unwrap_or(1.0);
     let orient_s: String = t
         .get("orientation")
-        .unwrap_or_else(|_| "horizontal".into());
+        .unwrap_or_else(|_| "vertical".into());
     let orientation = if orient_s == "vertical" {
         Orientation::Vertical
     } else {
@@ -236,9 +236,6 @@ impl LuaWidget {
         root_x: i32,
         root_y: i32,
     ) -> EventResult {
-        self.install_size();
-        self.install_socket();
-
         let f = match self.api.get::<Function>(fn_name) {
             Ok(f) => f,
             Err(_) => return EventResult::None,
@@ -307,17 +304,19 @@ impl LuaWidget {
                 eprintln!("[lua] popup apply_geometry error: {e}");
             }
 
-            popup.set_on_draw(|buf, area, _theme, alpha| {
+            let pop_bg = self.popup_style.bg;
+            let pop_border = self.popup_style.border;
+            popup.set_on_draw(move |buf, area, _theme, alpha| {
                 buf.fill_rounded_rect(
                     area,
                     (6, 6, 6, 6),
-                    apply_alpha(Color::rgb(0x22, 0x24, 0x30), alpha),
+                    apply_alpha(pop_bg, alpha),
                 );
                 buf.draw_rounded_border(
                     area,
                     (6, 6, 6, 6),
                     1,
-                    apply_alpha(Color::rgb(0x55, 0x5A, 0x72), alpha),
+                    apply_alpha(pop_border, alpha),
                 );
             });
 
@@ -393,7 +392,7 @@ impl LuaWidget {
         let style = PopupStyle {
             window_radius: win_r,
             item_radius: item_r,
-            ..Default::default()
+            ..self.popup_style
         };
 
         let mut menu = PopupMenu::new(menu_items)

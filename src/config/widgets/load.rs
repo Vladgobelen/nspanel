@@ -1,36 +1,5 @@
 //! Загрузка виджетов: чтение папки `widgets/` и парсинг `config.lua`
-//! каждого виджета в `WidgetEntry`.
-//!
-//! Одна ответственность: файловая система → `Vec<WidgetEntry>`.
-//! Сохранением занимается `save.rs`.
-//!
-//! ## `id` — из `config.lua`
-//!
-//! `id` виджета — **свойство виджета**, задаётся в `config.lua`:
-//! ```lua
-//! return {
-//!     id = "0",
-//!     type = "lua",
-//!     side = "left",
-//!     priority = 0,
-//!     ...
-//! }
-//! ```
-//!
-//! Если `id` в `config.lua` нет — fallback на имя папки (обратная
-//! совместимость со старыми виджетами, где `id` = имя папки).
-//!
-//! ## Порядок
-//!
-//! `entries` сортируются по `id` (лексикографически): `"0"`,
-//! `"1"`, `"clock"`, `"menu"`, `"tray"`, ... Панель грузит виджеты
-//! **в этом порядке**. Не по имени папки, не по `priority`.
-//!
-//! ## Если папки нет
-//!
-//! Создаётся. Виджет без `config.lua` пропускается (с предупреждением
-//! в stderr). Ошибка парсинга одного виджета не роняет загрузку
-//! остальных.
+//! каждого виджета в `WidgetEntry` с использованием общего `mlua::Lua`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,11 +9,8 @@ use mlua::{Lua, Table};
 use super::{ParamValue, Side, WidgetEntry, WidgetPrefs, WidgetsConfig};
 
 impl WidgetsConfig {
-    /// Загрузить все виджеты из `dir`. Если папки нет — создать.
-    ///
-    /// `entries` сортируются по `id` (из `config.lua`, fallback —
-    /// имя папки). Панель грузит виджеты в этом порядке.
-    pub fn load(dir: PathBuf) -> Result<Self, std::io::Error> {
+    /// Загрузить все виджеты из `dir` в общем `Lua`.
+    pub fn load(lua: &Lua, dir: PathBuf) -> Result<Self, std::io::Error> {
         std::fs::create_dir_all(&dir)?;
         let mut entries = Vec::new();
         let mut prefs = HashMap::new();
@@ -74,7 +40,7 @@ impl WidgetsConfig {
                 if p.exists() { Some(p) } else { None }
             };
 
-            match load_one(&dir_name, &config_path, widget_path) {
+            match load_one(lua, &dir_name, &config_path, widget_path) {
                 Ok(e) => {
                     prefs.insert(e.id.clone(), e.prefs);
                     entries.push(e);
@@ -88,28 +54,26 @@ impl WidgetsConfig {
             }
         }
 
-        // Порядок загрузки — по `id` (лексикографически).
         entries.sort_by(|a, b| a.id.cmp(&b.id));
 
         Ok(Self { dir, entries, prefs })
     }
 }
 
-/// Прочитать один `config.lua` и собрать `WidgetEntry`.
-///
-/// `dir_name` — имя папки (fallback для `id`, если в `config.lua`
-/// `id` не задан). `config_path` — путь к `config.lua` (обязательно).
-/// `widget_path` — путь к `widget.lua` (опционально).
 fn load_one(
+    lua: &Lua,
     dir_name: &str,
     config_path: &Path,
     widget_path: Option<PathBuf>,
 ) -> Result<WidgetEntry, mlua::Error> {
-    let lua = Lua::new();
-    let chunk = lua.load(config_path).into_function()?;
+    let env = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.set("__index", lua.globals())?;
+    env.set_metatable(Some(meta));
+
+    let chunk = lua.load(config_path).set_environment(env).into_function()?;
     let t: Table = chunk.call(())?;
 
-    // `id` — из `config.lua`, fallback — имя папки.
     let id: String = match t.get::<String>("id") {
         Ok(s) if !s.is_empty() => s,
         _ => dir_name.to_string(),
@@ -126,7 +90,6 @@ fn load_one(
     let enabled: bool = t.get("enabled").unwrap_or(true);
     let tooltip_enabled: bool = t.get("tooltip_enabled").unwrap_or(true);
 
-    // Параметры: все ключи, кроме служебных.
     let mut params: HashMap<String, ParamValue> = HashMap::new();
     for pair in t.pairs::<String, mlua::Value>() {
         let (k, v) = pair?;

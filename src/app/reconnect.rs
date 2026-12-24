@@ -1,54 +1,44 @@
-//! Подключение и переподключение виджетов к `nsbridge`.
+//! Переподключение общего сокета панели к `nsbridge`.
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
 
 use crate::app::runtime::Runtime;
-use crate::bridge::connect::recreate_bridge_connections;
+use crate::bridge::connect::{connect_bridge, RECONNECT_DELAY};
 use crate::bridge::ipc::UnixStreamClient;
-
-pub fn initial_connect(
-    rt: &mut Runtime,
-    sockets: &mut HashMap<String, UnixStreamClient>,
-) -> Option<Instant> {
-    if recreate_bridge_connections(&mut rt.panel, sockets, &rt.bridge_path) {
-        None
-    } else {
-        Some(Instant::now() + Duration::from_secs(2))
-    }
-}
 
 pub fn maybe_reconnect(
     rt: &mut Runtime,
-    sockets: &mut HashMap<String, UnixStreamClient>,
+    socket: &mut Option<Rc<RefCell<UnixStreamClient>>>,
     reconnect_at: Option<Instant>,
     now: Instant,
 ) -> Option<Instant> {
-    let expected = rt.panel.widget_count();
-    let any_disconnected =
-        sockets.len() < expected || sockets.values().any(|s| s.is_disconnected());
+    let disconnected = socket
+        .as_ref()
+        .map(|s| s.borrow().is_disconnected())
+        .unwrap_or(true);
 
-    if any_disconnected {
-        if let Some(due) = reconnect_at {
-            if now < due {
-                return Some(due);
-            }
-        }
-        if recreate_bridge_connections(&mut rt.panel, sockets, &rt.bridge_path) {
-            return None;
-        } else {
-            return Some(now + Duration::from_secs(1));
+    if !disconnected {
+        return None;
+    }
+
+    if socket.is_some() {
+        *socket = None;
+        rt.panel.set_shared_socket(None);
+    }
+
+    if let Some(due) = reconnect_at {
+        if now < due {
+            return Some(due);
         }
     }
 
-    let due = reconnect_at?;
-    if now < due {
-        return Some(due);
-    }
-
-    if recreate_bridge_connections(&mut rt.panel, sockets, &rt.bridge_path) {
-        None
-    } else {
-        Some(now + Duration::from_secs(1))
+    match connect_bridge(&mut rt.panel, &rt.bridge_path) {
+        Some(sock) => {
+            *socket = Some(sock);
+            None
+        }
+        None => Some(now + RECONNECT_DELAY),
     }
 }

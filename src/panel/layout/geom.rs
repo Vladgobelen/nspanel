@@ -3,9 +3,6 @@
 
 use nstk::{Field, Rect};
 
-use crate::config::widgets::Side;
-use crate::widget::Widget;
-
 use super::super::Panel;
 
 impl Panel {
@@ -28,6 +25,7 @@ impl Panel {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn layout_items(&self) -> Vec<(String, Rect, i32)> {
         let vertical = self.is_vertical();
         let panel_len = self.panel_len();

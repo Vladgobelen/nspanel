@@ -48,9 +48,6 @@ impl LuaWidget {
         x: i32,
         y: i32,
     ) -> EventResult {
-        self.install_size();
-        self.install_socket();
-
         let field_changed = field.handle_hover(x, y);
 
         let f = match self.api.get::<Function>("on_hover") {
@@ -108,8 +105,6 @@ impl LuaWidget {
         y: i32,
         dir: i32,
     ) -> EventResult {
-        self.install_size();
-        self.install_socket();
         let f = match self.api.get::<Function>("on_scroll") {
             Ok(f) => f,
             Err(_) => return EventResult::None,
@@ -137,8 +132,11 @@ impl LuaWidget {
         field: &mut Field,
         msg: &str,
     ) -> EventResult {
-        self.install_size();
-        self.install_socket();
+        if let Some(mode) = msg.strip_prefix("icon_mode:") {
+            self.set_icon_mode(mode, field);
+            return EventResult::Handled;
+        }
+
         let f = match self.api.get::<Function>("on_custom_action") {
             Ok(f) => f,
             Err(_) => return EventResult::None,
@@ -147,6 +145,9 @@ impl LuaWidget {
             Ok(Value::Table(t)) => {
                 self.mark_ok();
                 let wtype: String = t.get("window_type").unwrap_or_default();
+                if wtype == "close_popup" {
+                    return EventResult::ClosePopup;
+                }
                 if wtype == "popup" || wtype == "popup_menu" {
                     let rx: i32 = t.get("x").unwrap_or(0);
                     let ry: i32 = t.get("y").unwrap_or(0);

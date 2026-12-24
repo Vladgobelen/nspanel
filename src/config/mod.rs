@@ -17,7 +17,9 @@ pub struct Config {
     pub theme: ThemeConfig,
     #[allow(dead_code)]
     pub modules: Vec<String>,
+    #[allow(dead_code)]
     pub bindings: BindingsConfig,
+    #[allow(dead_code)]
     pub menu_items: Vec<MenuItemConfig>,
     pub widgets: WidgetsConfig,
 }
@@ -39,11 +41,13 @@ pub struct ThemeConfig {
     pub font_size: f32,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BindingsConfig {
     pub right_click_panel: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct MenuItemConfig {
     pub id: String,
@@ -51,6 +55,7 @@ pub struct MenuItemConfig {
     pub action: MenuItemAction,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum MenuItemAction {
     Run(String),
@@ -90,11 +95,11 @@ impl From<mlua::Error> for ConfigError {
 }
 
 impl Config {
-    pub fn load_default() -> Result<Self, ConfigError> {
+    pub fn load_default(lua: &Lua) -> Result<Self, ConfigError> {
         if let Ok(p) = std::env::var("NSPANEL_CONFIG") {
             let path = PathBuf::from(p);
             if path.exists() {
-                return Self::load(&path);
+                return Self::load(lua, &path);
             }
             return Err(ConfigError::Invalid(format!(
                 "NSPANEL_CONFIG points to non-existent file: {}",
@@ -106,7 +111,7 @@ impl Config {
         if !user_path.exists() {
             Self::create_user_config(&user_path)?;
         }
-        Self::load(&user_path)
+        Self::load(lua, &user_path)
     }
 
     pub fn user_config_path() -> Result<PathBuf, ConfigError> {
@@ -132,9 +137,13 @@ impl Config {
         Ok(())
     }
 
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let lua = Lua::new();
-        let chunk = lua.load(path).into_function()?;
+    pub fn load(lua: &Lua, path: &Path) -> Result<Self, ConfigError> {
+        let env = lua.create_table()?;
+        let meta = lua.create_table()?;
+        meta.set("__index", lua.globals())?;
+        env.set_metatable(Some(meta));
+
+        let chunk = lua.load(path).set_environment(env).into_function()?;
         let table: Table = chunk.call(())?;
         let mut cfg = parse::from_lua_table(&table)?;
 
@@ -143,7 +152,7 @@ impl Config {
             .map(|p| p.join("widgets"))
             .unwrap_or_else(|| PathBuf::from("widgets"));
 
-        cfg.widgets = WidgetsConfig::load(dir)?;
+        cfg.widgets = WidgetsConfig::load(lua, dir)?;
 
         Ok(cfg)
     }

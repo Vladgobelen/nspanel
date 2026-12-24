@@ -24,8 +24,6 @@ impl Panel {
             let better = match best {
                 None => true,
                 Some((_, bl)) => {
-                    // Оверлей панели (layer == 1) не перекрывает обычные виджеты (layer == 0),
-                    // но виджеты поверх оверлея (layer >= 2) имеют приоритет.
                     if bl == 0 && layer == 1 {
                         false
                     } else if bl == 1 && layer == 0 {
@@ -223,10 +221,7 @@ impl Panel {
                     EventResult::None
                 }
             }
-            WidgetEvent::Key { .. } => EventResult::None,
-            WidgetEvent::SocketReady | WidgetEvent::Timer | WidgetEvent::Custom(_) => {
-                EventResult::None
-            }
+            WidgetEvent::Key { .. } | WidgetEvent::Custom(_) => EventResult::None,
         }
     }
 

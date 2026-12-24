@@ -1,13 +1,16 @@
-//! `Runtime::setup` — по шагам. Только API `nstk`.
+//! `Runtime::setup` — по шагам. Единый `Rc<Lua>` для конфигов и всех виджетов.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use mlua::Lua;
 use nstk::field::{Anchor, Scale, Theme};
 use nstk::font::Font;
+use nstk::popup_menu::PopupStyle;
 use nstk::x11::window::WindowType;
 use nstk::x11::X11Backend;
-use nstk::{Color, Field};
+use nstk::{Color, Field, TooltipStyle};
 
 use crate::app::geometry::panel_rect_for;
 use crate::app::runtime::{MenuAction, Runtime};
@@ -18,12 +21,14 @@ use crate::widget;
 
 impl Runtime {
     pub fn setup() -> Result<Self, Box<dyn std::error::Error>> {
-        let config = setup_config()?;
+        let lua = widget::lua::create_shared_lua()?;
+        let config = Config::load_default(&lua)?;
         let theme = setup_theme(&config)?;
         let (x11, screen_w, screen_h) = setup_x11()?;
         let menu_action = Rc::new(RefCell::new(MenuAction::default()));
         let mut panel = setup_panel(&config, &theme, Rc::clone(&x11), screen_w, screen_h)?;
         setup_widgets(
+            Rc::clone(&lua),
             &config,
             &theme,
             Rc::clone(&x11),
@@ -37,14 +42,27 @@ impl Runtime {
         let widgets_locked = config.panel.widgets_locked;
         panel.set_locked_state(panel_locked, widgets_locked);
 
+        let mut popup_style = PopupStyle::default();
+        popup_style.bg = theme.bg;
+        popup_style.text_color = theme.fg;
+
+        let mut tooltip_style = TooltipStyle::default();
+        tooltip_style.bg = theme.bg;
+        tooltip_style.text_color = theme.fg;
+
         Ok(Self {
+            lua,
             x11,
             panel,
             popup: None,
+            de_settings_open: false,
             tooltip: None,
+            tooltip_target: None,
             menu_action,
             config,
             theme,
+            popup_style,
+            tooltip_style,
             position,
             panel_locked,
             widgets_locked,
@@ -55,15 +73,54 @@ impl Runtime {
     }
 }
 
-fn setup_config() -> Result<Config, Box<dyn std::error::Error>> {
-    Ok(Config::load_default()?)
+fn read_initial_de_colors() -> Option<(u32, u32)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let theme_json = std::fs::read_to_string(home.join(".config/nsde/theme.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&theme_json).ok()?;
+    if val.get("use_kde_theme").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+
+    let kdeglobals = std::fs::read_to_string(home.join(".config/kdeglobals")).ok()?;
+    let mut section = String::new();
+    let mut bg: Option<u32> = None;
+    let mut fg: Option<u32> = None;
+
+    for raw in kdeglobals.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_string();
+            continue;
+        }
+        if section != "Colors:Window" {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let parse_rgb = |s: &str| -> Option<u32> {
+            let mut p = s.split(',');
+            let r: u8 = p.next()?.trim().parse().ok()?;
+            let g: u8 = p.next()?.trim().parse().ok()?;
+            let b: u8 = p.next()?.trim().parse().ok()?;
+            Some(0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+        };
+        match k.trim() {
+            "BackgroundNormal" => bg = parse_rgb(v),
+            "ForegroundNormal" => fg = parse_rgb(v),
+            _ => {}
+        }
+    }
+
+    Some((bg.unwrap_or(0xFF202020), fg.unwrap_or(0xFFFFFFFF)))
 }
 
 fn setup_theme(config: &Config) -> Result<Theme, Box<dyn std::error::Error>> {
     let font = Font::load(&config.theme.font_path)?;
+    let (bg, fg) = read_initial_de_colors().unwrap_or((config.theme.bg, config.theme.fg));
     Ok(Theme {
-        bg: Color(config.theme.bg),
-        fg: Color(config.theme.fg),
+        bg: Color(bg),
+        fg: Color(fg),
         font,
         font_size: config.theme.font_size,
     })
@@ -86,7 +143,7 @@ fn panel_corner_radii(position: PanelPosition, round: i32) -> (i32, i32, i32, i3
 
 fn setup_panel(
     config: &Config,
-    _theme: &Theme,
+    theme: &Theme,
     x11: Rc<X11Backend>,
     screen_w: i32,
     screen_h: i32,
@@ -106,7 +163,7 @@ fn setup_panel(
         area.h as u16,
     )?;
     root.set_title("nspanel")?;
-    root.set_bg(Some(Color(config.theme.bg)));
+    root.set_bg(Some(theme.bg));
     root.set_border_radius_each(tl, tr, br, bl);
 
     let edge = match position {
@@ -131,7 +188,7 @@ fn setup_panel(
     root.show()?;
 
     let mut panel_field = Field::new(0, 0, area.w, area.h);
-    panel_field.set_bg(Some(Color(config.theme.bg)));
+    panel_field.set_bg(Some(theme.bg));
     panel_field.set_border_radius_each(tl, tr, br, bl);
     panel_field.set_anchor(Anchor::TOP_LEFT);
     panel_field.set_scale(Scale::BOTH);
@@ -146,6 +203,7 @@ fn setup_panel(
 }
 
 fn setup_widgets(
+    lua: Rc<Lua>,
     config: &Config,
     theme: &Theme,
     x11: Rc<X11Backend>,
@@ -154,6 +212,7 @@ fn setup_widgets(
 ) {
     for entry in &config.widgets.entries {
         let mut w = match widget::create(
+            Rc::clone(&lua),
             entry,
             theme,
             Rc::clone(&x11),
@@ -180,26 +239,6 @@ fn setup_widgets(
         eprintln!("[setup] added widget '{}' (idx = {})", id, idx);
     }
 
-    eprintln!(
-        "[setup] apply_prefs: {} entries",
-        config.widgets.prefs.len()
-    );
-    for (id, p) in config.widgets.prefs.iter() {
-        eprintln!(
-            "[setup]   pref widget='{}' side={:?} priority={}",
-            id, p.side, p.priority
-        );
-    }
-
     panel.apply_prefs(&config.widgets.prefs);
     panel.refresh_sizes();
-
-    eprintln!("[setup] layout after apply_prefs:");
-    for (i, (id, r, main_pos)) in panel.layout_items().iter().enumerate() {
-        eprintln!(
-            "[setup]   [{}] '{}' rect=({},{},{},{}) main_pos={}",
-            i, id, r.x, r.y, r.w, r.h, main_pos
-        );
-    }
-    eprintln!("[setup] positions = {:?}", panel.positions);
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! nspanel — панель NSDE на тулките nstk.
 
 mod app;

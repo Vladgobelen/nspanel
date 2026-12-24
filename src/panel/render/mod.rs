@@ -3,8 +3,6 @@
 mod dirty;
 mod invalidate;
 
-pub use dirty::*;
-pub use invalidate::*;
 
 use nstk::field::Theme;
 use super::Panel;

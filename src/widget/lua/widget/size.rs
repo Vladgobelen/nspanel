@@ -4,21 +4,9 @@ use std::sync::atomic::Ordering;
 
 use nstk::Field;
 
-use super::super::size::LuaSize;
 use super::LuaWidget;
 
 impl LuaWidget {
-    pub(super) fn install_size(&self) {
-        let _ = self.lua.globals().set(
-            "size",
-            LuaSize {
-                length: self.length.clone(),
-                dirty: self.relayout_dirty.clone(),
-                widget_id: self.id.clone(),
-            },
-        );
-    }
-
     pub(super) fn sync_length_from_api(&self) {
         if self.length.get().is_some() {
             return;

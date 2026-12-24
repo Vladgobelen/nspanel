@@ -1,21 +1,5 @@
+#![allow(dead_code)]
 //! `slider { ... }` — декларативный слайдер из Lua.
-//!
-//! Возвращает таблицу-описание. В отличие от `field {}`, это не
-//! `Field`-дерево, а отдельный элемент: `LuaWidget::render_field`
-//! увидит `__slider = true` и создаст/обновит `nstk::slider::Slider`
-//! как дочерний `Field` (через `Slider::into_field()`).
-//!
-//! В Lua:
-//! ```lua
-//! return slider {
-//!     x = 0, y = 0, w = 28, h = 120,
-//!     min = 0, max = 100, value = state.volume, step = 5,
-//!     orientation = "vertical",   -- "vertical" | "horizontal"
-//!     fill = Color.rgb(0x80, 0x80, 0x80),
-//!     on_change = function(v) state.volume = v; return true end,
-//!     on_release = function(v) eprintln("applied", v); return true end,
-//! }
-//! ```
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -35,9 +19,6 @@ pub fn install(lua: &Lua, globals: &Table) -> mlua::Result<()> {
 }
 
 /// Собрать `nstk::slider::Slider` из Lua-таблицы.
-///
-/// Колбэки `on_change`/`on_release` вызываются из Rust-слайдера;
-/// они замыкают `Rc<Lua>` + `state`, чтобы писать в состояние виджета.
 pub fn build_slider(
     t: &Table,
     lua: &Rc<Lua>,

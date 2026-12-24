@@ -7,7 +7,7 @@ pub mod sockets;
 
 use std::collections::HashMap;
 
-use nstk::{Field, Rect, Timer};
+use nstk::{Field, Rect};
 
 use crate::config::widgets::WidgetPrefs;
 use crate::widget::Widget;
@@ -32,9 +32,9 @@ pub struct Panel {
     pub widget_drag: Option<layout::drag::WidgetDragState>,
     pub insert_line: bool,
     pub hidden_overlays: Vec<usize>,
-    pub timers: Vec<(usize, Timer)>,
 }
 
+#[allow(dead_code)]
 impl Panel {
     pub fn new(root: Field, panel_idx: usize, position: PanelPosition) -> Self {
         Self {
@@ -49,7 +49,6 @@ impl Panel {
             widget_drag: None,
             insert_line: false,
             hidden_overlays: Vec::new(),
-            timers: Vec::new(),
         }
     }
 
@@ -65,11 +64,8 @@ impl Panel {
         self.root.rect()
     }
 
-    pub fn add_widget(&mut self, mut widget: Box<dyn Widget>, field: Field) -> usize {
+    pub fn add_widget(&mut self, widget: Box<dyn Widget>, field: Field) -> usize {
         let idx = self.widgets.len();
-        if let Some(timer) = widget.take_timer() {
-            self.register_timer(idx, timer);
-        }
         self.widgets.push(widget);
         self.root.children[self.panel_idx].add_child(field);
         self.positions.push(0);
@@ -120,40 +116,6 @@ impl Panel {
 
         if any {
             self.reflow();
-        }
-        any
-    }
-
-    pub fn register_timer(&mut self, idx: usize, timer: Timer) {
-        self.timers.retain(|(i, _)| *i != idx);
-        self.timers.push((idx, timer));
-    }
-
-    pub fn remove_timer(&mut self, idx: usize) {
-        self.timers.retain(|(i, _)| *i != idx);
-    }
-
-    pub fn next_tick(&self) -> Option<std::time::Instant> {
-        self.timers
-            .iter()
-            .filter_map(|(_, t)| t.next_tick())
-            .min()
-    }
-
-    pub fn tick_timers(&mut self, now: std::time::Instant, theme: &nstk::field::Theme) -> bool {
-        let mut fired: Vec<usize> = Vec::new();
-        for (idx, timer) in self.timers.iter_mut() {
-            if timer.tick(now) {
-                fired.push(*idx);
-            }
-        }
-
-        let mut any = false;
-        for idx in fired {
-            let r = self.dispatch_to(idx, crate::widget::WidgetEvent::Timer, theme);
-            if r.needs_render() {
-                any = true;
-            }
         }
         any
     }
