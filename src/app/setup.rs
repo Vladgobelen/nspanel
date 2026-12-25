@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use mlua::Lua;
+use nstk::edge_corner_radii;
 use nstk::field::{Anchor, Scale, Theme};
 use nstk::font::Font;
 use nstk::popup_menu::PopupStyle;
@@ -13,11 +14,11 @@ use nstk::{Color, Field, TooltipStyle};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
 
-use crate::app::geometry::panel_rect_for;
+use crate::app::geometry::{panel_rect_for, position_str};
 use crate::app::runtime::{MenuAction, Runtime};
 use crate::bridge::connect::socket_path;
 use crate::config::Config;
-use crate::panel::{Panel, PanelPosition};
+use crate::panel::Panel;
 use crate::widget;
 use crate::widget::lua::hotkeys::WidgetHotkeys;
 
@@ -101,15 +102,6 @@ fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32), Box<dyn std::error::Error>>
     Ok((x11, sw as i32, sh as i32))
 }
 
-fn panel_corner_radii(position: PanelPosition, round: i32) -> (i32, i32, i32, i32) {
-    match position {
-        PanelPosition::Top => (0, 0, round, round),
-        PanelPosition::Bottom => (round, round, 0, 0),
-        PanelPosition::Right => (round, 0, 0, round),
-        PanelPosition::Left => (0, round, round, 0),
-    }
-}
-
 fn setup_panel(
     config: &Config,
     theme: &Theme,
@@ -120,7 +112,7 @@ fn setup_panel(
     let thickness = config.panel.height as i32;
     let position = config.panel.position;
     let area = panel_rect_for(position, thickness, screen_w, screen_h);
-    let (tl, tr, br, bl) = panel_corner_radii(position, 6);
+    let (tl, tr, br, bl) = edge_corner_radii(position_str(position), 6);
 
     let mut root = Field::window_with_type(
         Rc::clone(&x11),
@@ -136,12 +128,15 @@ fn setup_panel(
     root.set_border_radius_each(tl, tr, br, bl);
 
     let edge = match position {
-        PanelPosition::Top => 2u32,
-        PanelPosition::Bottom => 3,
-        PanelPosition::Left => 0,
-        PanelPosition::Right => 1,
+        crate::panel::PanelPosition::Top => 2u32,
+        crate::panel::PanelPosition::Bottom => 3,
+        crate::panel::PanelPosition::Left => 0,
+        crate::panel::PanelPosition::Right => 1,
     };
-    let length = if matches!(position, PanelPosition::Top | PanelPosition::Bottom) {
+    let length = if matches!(
+        position,
+        crate::panel::PanelPosition::Top | crate::panel::PanelPosition::Bottom
+    ) {
         screen_w as u32
     } else {
         screen_h as u32

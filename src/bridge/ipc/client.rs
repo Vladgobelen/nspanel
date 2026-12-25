@@ -90,7 +90,7 @@ impl UnixStreamClient {
         Ok(())
     }
 
-    /// Надёжная запись: при разрыве сокета мгновенно переподключается и повторяет отправку.
+    /// Надёжная запись: при разрыве сокета пытается переподключиться и повторить отправку.
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         if self.disconnected {
             self.reconnect_now()?;
@@ -120,7 +120,6 @@ impl UnixStreamClient {
             match self.stream.read(&mut tmp) {
                 Ok(0) => {
                     self.disconnected = true;
-                    let _ = self.reconnect_now();
                     break;
                 }
                 Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
@@ -128,7 +127,6 @@ impl UnixStreamClient {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => {
                     self.disconnected = true;
-                    let _ = self.reconnect_now();
                     return Err(e);
                 }
             }

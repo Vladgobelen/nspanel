@@ -15,7 +15,6 @@ pub fn handle_widget_drag(rt: &mut Runtime, ev: &Event) -> bool {
             let y = e.root_y as i32;
             if Some(e.event) == rt.panel.root.window_id() {
                 if rt.panel.handle_press(x, y, e.detail) {
-                    eprintln!("[CLICK-TRACE:1c-DRAG] intercepted by widget drag!");
                     if let Some(id) = rt.panel.root.window_id() {
                         let _ = rt.x11.grab_pointer(id);
                     }

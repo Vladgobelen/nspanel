@@ -1,5 +1,6 @@
 //! Перетаскивание самой Dock-панели к краям экрана и смена её позиции.
 
+use nstk::edge_corner_radii;
 use nstk::field::Invalidate;
 use nstk::geometry::Rect;
 use x11rb::protocol::Event;
@@ -74,12 +75,7 @@ fn apply_panel_edge(rt: &mut Runtime, edge: PanelPosition) {
 
     let thickness = rt.config.panel.height as i32;
     let rect = panel_rect_for(edge, thickness, rt.screen_w, rt.screen_h);
-    let (tl, tr, br, bl) = match edge {
-        PanelPosition::Top => (0, 0, 6, 6),
-        PanelPosition::Bottom => (6, 6, 0, 0),
-        PanelPosition::Right => (6, 0, 0, 6),
-        PanelPosition::Left => (0, 6, 6, 0),
-    };
+    let (tl, tr, br, bl) = edge_corner_radii(position_str(edge), 6);
 
     rt.panel.root.set_position(rect.x, rect.y);
     rt.panel.root.set_size(rect.w, rect.h);

@@ -3,22 +3,14 @@
 use std::rc::Rc;
 
 use mlua::{Function, Table, Value};
+use nstk::edge_corner_radii;
 use nstk::lua::{open_lua_popup, LuaPopup};
 use nstk::Field;
 
-use crate::panel::PanelPosition;
+use crate::app::geometry::position_str;
 use crate::widget::EventResult;
 
 use super::LuaWidget;
-
-fn corner_radii(position: PanelPosition, round: i32) -> (i32, i32, i32, i32) {
-    match position {
-        PanelPosition::Top => (0, 0, round, round),
-        PanelPosition::Bottom => (round, round, 0, 0),
-        PanelPosition::Right => (round, 0, 0, round),
-        PanelPosition::Left => (0, round, round, 0),
-    }
-}
 
 impl LuaWidget {
     pub(super) fn open_popup_lua(
@@ -62,8 +54,9 @@ impl LuaWidget {
         root_y: i32,
     ) -> EventResult {
         let ma = Rc::clone(&self.menu_action);
-        let win_default = corner_radii(self.panel_position, 6);
-        let item_default = corner_radii(self.panel_position, 4);
+        let pos_s = position_str(self.panel_position);
+        let win_default = edge_corner_radii(pos_s, 6);
+        let item_default = edge_corner_radii(pos_s, 4);
 
         let opened = match open_lua_popup(
             Rc::clone(&self.x11),

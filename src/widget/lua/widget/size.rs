@@ -30,7 +30,6 @@ impl LuaWidget {
             .api
             .get("size_mode")
             .unwrap_or_else(|_| "<none>".into());
-        let api_length: Option<u32> = self.api.get::<u32>("length").ok();
 
         let along = if let Some(len) = self.length.get() {
             if len == 0 {
@@ -38,18 +37,11 @@ impl LuaWidget {
             } else {
                 len.max(1)
             }
+        } else if size_mode == "fixed" {
+            self.api.get::<u32>("length").unwrap_or(32).max(1)
         } else {
-            if size_mode == "fixed" {
-                self.api.get::<u32>("length").unwrap_or(32).max(1)
-            } else {
-                panel_len.max(1) as u32
-            }
+            panel_len.max(1) as u32
         };
-
-        eprintln!(
-            "[size] '{}' self.length={:?} api.size_mode={:?} api.length={:?} margin={} panel_len={} vertical={} -> along={} across={}",
-            self.id, self.length.get(), size_mode, api_length, margin, panel_len, vertical, along, across
-        );
 
         if vertical {
             (across, along)
