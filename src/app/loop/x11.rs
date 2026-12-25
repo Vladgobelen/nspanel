@@ -254,9 +254,6 @@ fn dispatch_to_widgets(rt: &mut Runtime, ev: &Event) {
             EventResult::OpenMenu(menu) => {
                 hide_tooltip(rt);
                 close_popup_cleanly(rt);
-                if let Some(id) = menu.rect().and_then(|_| None::<u32>) {
-                    let _ = id;
-                }
                 rt.popup = Some(Popup::Menu(menu));
             }
             EventResult::OpenPopup(win, spec) => {

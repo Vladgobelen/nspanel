@@ -2,11 +2,8 @@
 
 use mlua::Table;
 
-use crate::config::{
-    BindingsConfig, Config, ConfigError, MenuItemAction, MenuItemConfig, PanelConfig,
-    ThemeConfig,
-};
 use crate::config::widgets::WidgetsConfig;
+use crate::config::{Config, ConfigError, PanelConfig, ThemeConfig};
 use crate::panel::PanelPosition;
 
 pub fn from_lua_table(root: &Table) -> Result<Config, ConfigError> {
@@ -50,22 +47,6 @@ pub fn from_lua_table(root: &Table) -> Result<Config, ConfigError> {
         .get("font_size")
         .map_err(|_| ConfigError::Invalid("missing 'theme.font_size'".into()))?;
 
-    let mut modules = Vec::new();
-    if let Ok(mods_t) = root.get::<Table>("modules") {
-        for pair in mods_t.sequence_values::<String>() {
-            modules.push(pair?);
-        }
-    }
-
-    let bindings_t: Table = root
-        .get("bindings")
-        .map_err(|_| ConfigError::Invalid("missing 'bindings' table".into()))?;
-    let right_click_panel: String = bindings_t
-        .get("right_click_panel")
-        .map_err(|_| ConfigError::Invalid("missing 'bindings.right_click_panel'".into()))?;
-
-    let menu_items = parse_menu_items(root)?;
-
     Ok(Config {
         panel: PanelConfig {
             height,
@@ -80,53 +61,6 @@ pub fn from_lua_table(root: &Table) -> Result<Config, ConfigError> {
             font_path,
             font_size,
         },
-        modules,
-        bindings: BindingsConfig { right_click_panel },
-        menu_items,
         widgets: WidgetsConfig::default(),
     })
-}
-
-fn parse_menu_items(root: &Table) -> Result<Vec<MenuItemConfig>, ConfigError> {
-    let mut menu_items = Vec::new();
-    let items_t: Table = root
-        .get("menu_items")
-        .map_err(|_| ConfigError::Invalid("missing 'menu_items' table".into()))?;
-    for pair in items_t.sequence_values::<Table>() {
-        let item = pair?;
-        let id: String = item
-            .get("id")
-            .map_err(|_| ConfigError::Invalid("menu_items[].id missing".into()))?;
-        let label: String = item
-            .get("label")
-            .map_err(|_| ConfigError::Invalid("menu_items[].label missing".into()))?;
-        let action_t: Table = item
-            .get("action")
-            .map_err(|_| ConfigError::Invalid("menu_items[].action missing".into()))?;
-        let kind: String = action_t
-            .get("type")
-            .map_err(|_| ConfigError::Invalid("menu_items[].action.type missing".into()))?;
-        let action = match kind.as_str() {
-            "run" => {
-                let cmd: String = action_t.get("cmd").map_err(|_| {
-                    ConfigError::Invalid("menu_items[].action.cmd missing for type 'run'".into())
-                })?;
-                MenuItemAction::Run(cmd)
-            }
-            "log" => {
-                let msg: String = action_t.get("msg").map_err(|_| {
-                    ConfigError::Invalid("menu_items[].action.msg missing for type 'log'".into())
-                })?;
-                MenuItemAction::Log(msg)
-            }
-            "quit" => MenuItemAction::Quit,
-            other => {
-                return Err(ConfigError::Invalid(format!(
-                    "menu_items[].action.type must be 'run'|'log'|'quit', got '{other}'"
-                )))
-            }
-        };
-        menu_items.push(MenuItemConfig { id, label, action });
-    }
-    Ok(menu_items)
 }

@@ -15,12 +15,6 @@ const DEFAULT_CONFIG: &str = include_str!("default.lua");
 pub struct Config {
     pub panel: PanelConfig,
     pub theme: ThemeConfig,
-    #[allow(dead_code)]
-    pub modules: Vec<String>,
-    #[allow(dead_code)]
-    pub bindings: BindingsConfig,
-    #[allow(dead_code)]
-    pub menu_items: Vec<MenuItemConfig>,
     pub widgets: WidgetsConfig,
 }
 
@@ -39,28 +33,6 @@ pub struct ThemeConfig {
     pub fg: u32,
     pub font_path: String,
     pub font_size: f32,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct BindingsConfig {
-    pub right_click_panel: String,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct MenuItemConfig {
-    pub id: String,
-    pub label: String,
-    pub action: MenuItemAction,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub enum MenuItemAction {
-    Run(String),
-    Log(String),
-    Quit,
 }
 
 #[derive(Debug)]
