@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use nstk::field::Theme;
 use nstk::popup_menu::PopupStyle;
@@ -31,6 +32,10 @@ impl Widget for LuaWidget {
         self.current_hotkeys()
     }
 
+    fn take_hotkeys_dirty(&self) -> bool {
+        self.hotkeys_dirty.swap(false, Ordering::Relaxed)
+    }
+
     fn on_event(&mut self, field: &mut Field, ev: WidgetEvent) -> EventResult {
         if self.disabled {
             return EventResult::None;
@@ -40,11 +45,7 @@ impl Widget for LuaWidget {
                 self.sync_screen_coords(field, root_x, root_y, x, y);
 
                 if button == 3 {
-                    let res = self.open_popup_lua("right_click", field, x, y, root_x, root_y);
-                    if !matches!(res, EventResult::None) {
-                        return res;
-                    }
-                    return self.open_icon_theme_menu(root_x, root_y);
+                    return self.open_popup_lua("right_click", field, x, y, root_x, root_y);
                 }
 
                 if button == 2 {

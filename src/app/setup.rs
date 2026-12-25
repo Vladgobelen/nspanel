@@ -1,7 +1,6 @@
-//! `Runtime::setup` — по шагам. Единый `Rc<Lua>` для конфигов и всех виджетов.
+//! `Runtime::setup` — инициализация окна панели и загрузка виджетов.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use mlua::Lua;
@@ -11,6 +10,8 @@ use nstk::popup_menu::PopupStyle;
 use nstk::x11::window::WindowType;
 use nstk::x11::X11Backend;
 use nstk::{Color, Field, TooltipStyle};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
 
 use crate::app::geometry::panel_rect_for;
 use crate::app::runtime::{MenuAction, Runtime};
@@ -57,7 +58,6 @@ impl Runtime {
             panel,
             hotkeys: WidgetHotkeys::default(),
             popup: None,
-            de_settings_open: false,
             tooltip: None,
             tooltip_target: None,
             menu_action,
@@ -77,54 +77,11 @@ impl Runtime {
     }
 }
 
-fn read_initial_de_colors() -> Option<(u32, u32)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let theme_json = std::fs::read_to_string(home.join(".config/nsde/theme.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&theme_json).ok()?;
-    if val.get("use_kde_theme").and_then(|v| v.as_bool()) != Some(true) {
-        return None;
-    }
-
-    let kdeglobals = std::fs::read_to_string(home.join(".config/kdeglobals")).ok()?;
-    let mut section = String::new();
-    let mut bg: Option<u32> = None;
-    let mut fg: Option<u32> = None;
-
-    for raw in kdeglobals.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].to_string();
-            continue;
-        }
-        if section != "Colors:Window" {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let parse_rgb = |s: &str| -> Option<u32> {
-            let mut p = s.split(',');
-            let r: u8 = p.next()?.trim().parse().ok()?;
-            let g: u8 = p.next()?.trim().parse().ok()?;
-            let b: u8 = p.next()?.trim().parse().ok()?;
-            Some(0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
-        };
-        match k.trim() {
-            "BackgroundNormal" => bg = parse_rgb(v),
-            "ForegroundNormal" => fg = parse_rgb(v),
-            _ => {}
-        }
-    }
-
-    Some((bg.unwrap_or(0xFF202020), fg.unwrap_or(0xFFFFFFFF)))
-}
-
 fn setup_theme(config: &Config) -> Result<Theme, Box<dyn std::error::Error>> {
     let font = Font::load(&config.theme.font_path)?;
-    let (bg, fg) = read_initial_de_colors().unwrap_or((config.theme.bg, config.theme.fg));
     Ok(Theme {
-        bg: Color(bg),
-        fg: Color(fg),
+        bg: Color(config.theme.bg),
+        fg: Color(config.theme.fg),
         font,
         font_size: config.theme.font_size,
     })
@@ -132,6 +89,14 @@ fn setup_theme(config: &Config) -> Result<Theme, Box<dyn std::error::Error>> {
 
 fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32), Box<dyn std::error::Error>> {
     let x11 = Rc::new(X11Backend::new()?);
+    {
+        let conn = x11.conn.borrow();
+        let _ = conn.change_window_attributes(
+            x11.root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        );
+        let _ = conn.flush();
+    }
     let (sw, sh) = x11.screen_size();
     Ok((x11, sw as i32, sh as i32))
 }

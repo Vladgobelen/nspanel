@@ -1,10 +1,10 @@
-//! `render_field` — вызов `M.render` и применение результата.
+//! `render_field` — вызов `M.render` и применение результата через `nstk::lua`.
 
 use mlua::{Function, Value};
 
+use nstk::lua::{apply_table_to_field, BuildContext};
 use nstk::{Field, Rect};
 
-use super::super::field_lua::apply_table_to_field;
 use super::LuaWidget;
 
 impl LuaWidget {
@@ -43,7 +43,11 @@ impl LuaWidget {
             let has_pos = t.get::<i32>("x").is_ok() && t.get::<i32>("y").is_ok();
             let (x, y) = (field.x, field.y);
 
-            apply_table_to_field(&t, field, &self.lua, &self.state, Some(&self.x11));
+            let mut ctx = BuildContext {
+                state: Some(self.state.clone()),
+                ..Default::default()
+            };
+            apply_table_to_field(&t, field, &mut ctx);
 
             if !has_pos {
                 field.set_position(x, y);

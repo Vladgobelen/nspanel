@@ -401,8 +401,10 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "freetype-rs",
+ "mlua",
  "nix",
  "png",
+ "serde_json",
  "ttf-parser",
  "x11rb",
 ]

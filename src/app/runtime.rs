@@ -4,9 +4,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use mlua::{Lua, RegistryKey};
-use nstk::field::Theme;
+use mlua::{Lua, RegistryKey, Table};
+use nstk::field::{Invalidate, Theme};
+use nstk::lua::sync_popup_from_table;
 use nstk::popup_menu::{PopupMenu, PopupStyle};
+use nstk::popup_window::PopupWindowStyle;
 use nstk::x11::X11Backend;
 use nstk::{Color, PopupWindow, Rect, Tooltip, TooltipStyle};
 
@@ -24,17 +26,15 @@ pub struct MenuAction {
 /// Открытый попап: либо контекстное меню (`PopupMenu`), либо окно (`PopupWindow`) с опциональной Lua-спецификацией.
 pub enum Popup {
     Menu(PopupMenu),
-    Window(PopupWindow, Option<(RegistryKey, mlua::RegistryKey)>),
+    Window(PopupWindow, Option<(RegistryKey, RegistryKey)>),
 }
 
 pub struct Runtime {
-    #[allow(dead_code)]
     pub lua: Rc<Lua>,
     pub x11: Rc<X11Backend>,
     pub panel: Panel,
     pub hotkeys: WidgetHotkeys,
     pub popup: Option<Popup>,
-    pub de_settings_open: bool,
     pub tooltip: Option<Tooltip>,
     pub tooltip_target: Option<(usize, Rect)>,
     pub menu_action: Rc<RefCell<MenuAction>>,
@@ -93,6 +93,30 @@ impl Runtime {
         self.panel.root.set_bg(Some(Color(panel_bg)));
         self.panel.panel_field_mut().set_bg(Some(Color(panel_bg)));
         self.panel.set_de_theme(data, self.popup_style);
-        self.panel.root.invalidate(nstk::field::Invalidate::Recursive);
+        self.panel.root.invalidate(Invalidate::Recursive);
+        self.panel.render(&self.theme);
+        self.panel.root.clear_dirty();
+
+        if let Some(Popup::Window(win, spec_opt)) = self.popup.as_mut() {
+            win.set_style(PopupWindowStyle {
+                bg: self.popup_style.bg,
+                border: self.popup_style.border,
+                border_width: self.popup_style.border_width,
+                radius: (6, 6, 6, 6),
+            });
+            if let Some((tbl_key, state_key)) = spec_opt {
+                if let (Ok(tbl), Ok(st)) = (
+                    self.lua.registry_value::<Table>(tbl_key),
+                    self.lua.registry_value::<Table>(state_key),
+                ) {
+                    if let Ok(on_th) = tbl.get::<mlua::Function>("on_theme_changed") {
+                        let _ = on_th.call::<()>(&st);
+                    }
+                    sync_popup_from_table(&tbl, &mut win.field, Some(&st));
+                }
+            }
+            win.field.invalidate(Invalidate::Recursive);
+            win.render_if_dirty(&self.theme);
+        }
     }
 }

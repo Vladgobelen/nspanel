@@ -159,8 +159,9 @@ impl LuaWidget {
         field: &mut Field,
         msg: &str,
     ) -> EventResult {
-        if let Some(mode) = msg.strip_prefix("icon_mode:") {
-            self.set_icon_mode(mode, field);
+        if msg == "refresh_icon" {
+            self.sync_widget_icon();
+            self.render_field(field);
             return EventResult::Handled;
         }
 

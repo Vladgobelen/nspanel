@@ -1,8 +1,7 @@
-//! Сохранение `side`/`priority` и строковых параметров виджета обратно в его `config.lua`
+//! Сохранение `side`/`priority` виджета обратно в его `config.lua`
 //! (merge, без затирания остальных полей).
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use super::{Side, WidgetPrefs, WidgetsConfig};
 
@@ -52,13 +51,6 @@ impl WidgetsConfig {
         std::fs::write(&e.config_path, out)?;
         Ok(())
     }
-}
-
-pub fn save_config_str(config_path: &Path, key: &str, val: &str) -> Result<(), std::io::Error> {
-    let src = std::fs::read_to_string(config_path)?;
-    let out = replace_key(&src, key, &format!("\"{}\"", val));
-    std::fs::write(config_path, out)?;
-    Ok(())
 }
 
 fn replace_key(src: &str, key: &str, value: &str) -> String {

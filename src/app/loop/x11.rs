@@ -5,13 +5,13 @@ use std::rc::Rc;
 use mlua::Table;
 use nstk::field::Invalidate;
 use nstk::geometry::Rect;
+use nstk::lua::sync_popup_from_table;
 use nstk::{PopupPlacement, Tooltip};
 use x11rb::protocol::xproto::MotionNotifyEvent;
 use x11rb::protocol::Event;
 
 use crate::app::runtime::{Popup, Runtime};
 use crate::panel::PanelPosition;
-use crate::widget::lua::field_lua::sync_popup_from_table;
 use crate::widget::{EventResult, WidgetEvent};
 
 use super::panel_drag::handle_panel_drag;
@@ -26,14 +26,10 @@ pub fn hide_tooltip(rt: &mut Runtime) {
 }
 
 fn is_capturing_hotkey(rt: &Runtime) -> bool {
-    if let Some(Popup::Window(_, Some((_, state_key)))) = rt.popup.as_ref() {
-        if let Ok(st) = rt.lua.registry_value::<Table>(state_key) {
-            if let Ok(cap) = st.get::<String>("capturing_hotkey") {
-                return !cap.is_empty();
-            }
-        }
-    }
-    false
+    matches!(
+        rt.popup.as_ref(),
+        Some(Popup::Window(win, _)) if win.is_capturing_combo()
+    )
 }
 
 pub fn refresh_open_popup_after_hotkey(rt: &mut Runtime) {
@@ -45,7 +41,7 @@ pub fn refresh_open_popup_after_hotkey(rt: &mut Runtime) {
             if let Ok(on_sync) = tbl.get::<mlua::Function>("on_sync") {
                 let _ = on_sync.call::<()>(&st);
             }
-            sync_popup_from_table(&tbl, &mut p.field, &rt.lua, &st);
+            sync_popup_from_table(&tbl, &mut p.field, Some(&st));
             p.field.invalidate(Invalidate::Recursive);
             p.render_if_dirty(&rt.theme);
         }
@@ -258,11 +254,17 @@ fn dispatch_to_widgets(rt: &mut Runtime, ev: &Event) {
             EventResult::OpenMenu(menu) => {
                 hide_tooltip(rt);
                 close_popup_cleanly(rt);
+                if let Some(id) = menu.rect().and_then(|_| None::<u32>) {
+                    let _ = id;
+                }
                 rt.popup = Some(Popup::Menu(menu));
             }
             EventResult::OpenPopup(win, spec) => {
                 hide_tooltip(rt);
                 close_popup_cleanly(rt);
+                if let Some(wid) = win.window_id() {
+                    let _ = rt.x11.grab_pointer(wid);
+                }
                 rt.popup = Some(Popup::Window(win, spec));
             }
             EventResult::ClosePopup => {

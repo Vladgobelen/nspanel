@@ -87,6 +87,10 @@ pub trait Widget {
         HashMap::new()
     }
 
+    fn take_hotkeys_dirty(&self) -> bool {
+        false
+    }
+
     fn set_shared_socket(&mut self, _socket: Option<Rc<RefCell<UnixStreamClient>>>) {}
 
     fn set_de_theme(

@@ -1,26 +1,23 @@
-//! Переподключение общего сокета панели к `nsbridge`.
+//! Событийное переподключение к `nsbridge` через `DirWatcher` (ноль таймеров).
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
 
 use crate::app::runtime::Runtime;
-use crate::bridge::connect::{connect_bridge, RECONNECT_DELAY};
+use crate::bridge::connect::connect_bridge;
 use crate::bridge::ipc::UnixStreamClient;
 
-pub fn maybe_reconnect(
+pub fn ensure_bridge_connected(
     rt: &mut Runtime,
     socket: &mut Option<Rc<RefCell<UnixStreamClient>>>,
-    reconnect_at: Option<Instant>,
-    now: Instant,
-) -> Option<Instant> {
+) {
     let disconnected = socket
         .as_ref()
         .map(|s| s.borrow().is_disconnected())
         .unwrap_or(true);
 
     if !disconnected {
-        return None;
+        return;
     }
 
     if socket.is_some() {
@@ -28,17 +25,7 @@ pub fn maybe_reconnect(
         rt.panel.set_shared_socket(None);
     }
 
-    if let Some(due) = reconnect_at {
-        if now < due {
-            return Some(due);
-        }
-    }
-
-    match connect_bridge(&mut rt.panel, &rt.bridge_path) {
-        Some(sock) => {
-            *socket = Some(sock);
-            None
-        }
-        None => Some(now + RECONNECT_DELAY),
+    if let Some(sock) = connect_bridge(&mut rt.panel, &rt.bridge_path) {
+        *socket = Some(sock);
     }
 }

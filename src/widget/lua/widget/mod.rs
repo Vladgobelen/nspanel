@@ -1,4 +1,4 @@
-//! `LuaWidget`: модель Lua-виджета с изолированным `_ENV` в общем `Rc<Lua>`.
+//! `LuaWidget`: модель Lua-виджета с изолированным `_ENV` из `nstk::lua`.
 
 pub mod adapter;
 pub mod events;
@@ -17,23 +17,22 @@ use std::sync::Arc;
 use mlua::{Lua, Table, Value};
 
 use nstk::field::Theme;
-use nstk::popup_menu::{MenuActionKind, PopupMenu, PopupMenuItem, PopupStyle};
+use nstk::lua::{create_isolated_env, load_chunk_isolated};
+use nstk::popup_menu::PopupStyle;
 use nstk::x11::X11Backend;
 use nstk::Field;
 
 use crate::app::runtime::MenuAction;
 use crate::bridge::ipc::UnixStreamClient;
-use crate::config::widgets::save::save_config_str;
 use crate::config::widgets::{ParamValue, WidgetEntry};
 use crate::panel::PanelPosition;
-use crate::widget::EventResult;
 
+use super::hotkeys::LuaHotkeysHandle;
 use super::size::LuaSize;
 use super::socket::LuaSocket;
 
 pub struct LuaWidget {
     pub id: String,
-    pub config_path: PathBuf,
     pub widget_dir: PathBuf,
     pub icon_mode: String,
     pub last_panel_bg: u32,
@@ -45,6 +44,7 @@ pub struct LuaWidget {
     pub incoming_frames: Rc<RefCell<Vec<Vec<u8>>>>,
     pub length: Rc<Cell<Option<u32>>>,
     pub relayout_dirty: Arc<AtomicBool>,
+    pub hotkeys_dirty: Arc<AtomicBool>,
     pub tooltip_enabled: bool,
     pub errors: u32,
     pub disabled: bool,
@@ -63,27 +63,6 @@ fn is_dark_argb(argb: u32) -> bool {
     luma < 128.0
 }
 
-fn resolve_widget_icon(dir: &Path, mode: &str, is_dark_panel: bool) -> Option<PathBuf> {
-    let use_dark = match mode {
-        "dark" => true,
-        "light" => false,
-        _ => is_dark_panel,
-    };
-    let themed = if use_dark {
-        dir.join("icon_dark.png")
-    } else {
-        dir.join("icon_light.png")
-    };
-    if themed.is_file() {
-        return Some(themed);
-    }
-    let fallback = dir.join("icon.png");
-    if fallback.is_file() {
-        return Some(fallback);
-    }
-    None
-}
-
 impl LuaWidget {
     pub fn load(
         lua: Rc<Lua>,
@@ -98,13 +77,10 @@ impl LuaWidget {
             .as_deref()
             .ok_or("missing widget.lua path")?;
 
-        let env = lua.create_table()?;
-        let meta = lua.create_table()?;
-        meta.set("__index", lua.globals())?;
-        env.set_metatable(Some(meta))?;
-
+        let env = create_isolated_env(&lua)?;
         let length = Rc::new(Cell::new(None));
         let relayout_dirty = Arc::new(AtomicBool::new(false));
+        let hotkeys_dirty = Arc::new(AtomicBool::new(false));
         let incoming_frames = Rc::new(RefCell::new(Vec::new()));
 
         env.set(
@@ -113,6 +89,12 @@ impl LuaWidget {
                 length: Rc::clone(&length),
                 dirty: Arc::clone(&relayout_dirty),
                 widget_id: entry.id.clone(),
+            },
+        )?;
+        env.set(
+            "hotkeys_ctrl",
+            LuaHotkeysHandle {
+                dirty: Arc::clone(&hotkeys_dirty),
             },
         )?;
         env.set("socket", Value::Nil)?;
@@ -127,12 +109,10 @@ impl LuaWidget {
             _ => "auto".to_string(),
         };
 
-        let chunk = lua
-            .load(path)
-            .set_name(&entry.id)
-            .set_environment(env.clone())
-            .into_function()?;
-        let api: Table = chunk.call(())?;
+        let api_val = load_chunk_isolated(&lua, path, &entry.id, env.clone())?;
+        let Value::Table(api) = api_val else {
+            return Err("widget.lua must return a table".into());
+        };
         let state = lua.create_table()?;
 
         let pos_str = match panel_position {
@@ -160,7 +140,6 @@ impl LuaWidget {
 
         let widget = Self {
             id: entry.id.clone(),
-            config_path: entry.config_path.clone(),
             widget_dir,
             icon_mode,
             last_panel_bg: theme.bg.0,
@@ -172,6 +151,7 @@ impl LuaWidget {
             incoming_frames,
             length,
             relayout_dirty,
+            hotkeys_dirty,
             tooltip_enabled: entry.tooltip_enabled,
             errors: 0,
             disabled: false,
@@ -218,77 +198,21 @@ impl LuaWidget {
         }
     }
 
-    pub fn has_themed_icons(&self) -> bool {
-        self.widget_dir.join("icon_dark.png").is_file()
-            || self.widget_dir.join("icon_light.png").is_file()
-    }
-
     pub fn sync_widget_icon(&self) {
+        let mode = self
+            .state
+            .get::<String>("icon_mode")
+            .unwrap_or_else(|_| self.icon_mode.clone());
         let dark = is_dark_argb(self.last_panel_bg);
         let _ = self.state.set("is_dark_theme", dark);
-        let _ = self.state.set("icon_mode", self.icon_mode.as_str());
-        match resolve_widget_icon(&self.widget_dir, &self.icon_mode, dark) {
-            Some(p) => {
-                let _ = self.state.set("widget_icon", p.to_string_lossy().as_ref());
-            }
-            None => {
-                let _ = self.state.set("widget_icon", Value::Nil);
-            }
-        }
-    }
-
-    pub fn set_icon_mode(&mut self, mode: &str, field: &mut Field) {
-        let normalized = match mode {
-            "dark" => "dark",
-            "light" => "light",
-            _ => "auto",
-        };
-        self.icon_mode = normalized.to_string();
-        let _ = save_config_str(&self.config_path, "icon_mode", normalized);
-        self.sync_widget_icon();
-        self.render_field(field);
-    }
-
-    pub fn open_icon_theme_menu(&self, root_x: i32, root_y: i32) -> EventResult {
-        if !self.has_themed_icons() {
-            return EventResult::None;
-        }
-        let m_auto = if self.icon_mode == "auto" { "✓ " } else { "   " };
-        let m_dark = if self.icon_mode == "dark" { "✓ " } else { "   " };
-        let m_light = if self.icon_mode == "light" { "✓ " } else { "   " };
-
-        let items = vec![
-            PopupMenuItem::new(
-                format!("{m_auto}Иконка: Авто"),
-                MenuActionKind::Custom(format!("{}:icon_mode:auto", self.id)),
-            ),
-            PopupMenuItem::new(
-                format!("{m_dark}Иконка: Тёмная тема"),
-                MenuActionKind::Custom(format!("{}:icon_mode:dark", self.id)),
-            ),
-            PopupMenuItem::new(
-                format!("{m_light}Иконка: Светлая тема"),
-                MenuActionKind::Custom(format!("{}:icon_mode:light", self.id)),
-            ),
-        ];
-
-        let ma = Rc::clone(&self.menu_action);
-        let mut menu = PopupMenu::new(items)
-            .with_style(self.popup_style)
-            .with_executor(move |act| {
-                if let MenuActionKind::Custom(rest) = act {
-                    if let Some((wid, msg)) = rest.split_once(':') {
-                        ma.borrow_mut().custom_action = Some((wid.to_string(), msg.to_string()));
-                    }
-                }
-            });
-
-        let (sw, sh) = self.x11.screen_size();
-        let screen_rect = nstk::Rect::new(0, 0, sw as i32, sh as i32);
-        if menu.open(Rc::clone(&self.x11), root_x, root_y, screen_rect).is_ok() {
-            EventResult::OpenMenu(menu)
+        let _ = self.state.set("icon_mode", mode.as_str());
+        let default_icon = self.widget_dir.join("icon.png");
+        if default_icon.is_file() {
+            let _ = self
+                .state
+                .set("widget_icon", default_icon.to_string_lossy().as_ref());
         } else {
-            EventResult::None
+            let _ = self.state.set("widget_icon", Value::Nil);
         }
     }
 

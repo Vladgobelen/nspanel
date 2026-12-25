@@ -3,10 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::app::r#loop::popup::{apply_menu_action, close_popup_cleanly};
-use crate::app::runtime::{Popup, Runtime};
+use crate::app::r#loop::menu_actions::apply_menu_action;
+use crate::app::runtime::Runtime;
 use crate::bridge::ipc::UnixStreamClient;
-use crate::widget::{EventResult, WidgetEvent};
 
 pub fn handle_socket(
     rt: &mut Runtime,
@@ -51,23 +50,6 @@ pub fn handle_socket(
     }
 
     rt.panel.notify_socket_frames(&frames, &rt.theme);
-
-    if theme_updated && rt.de_settings_open && matches!(rt.popup, Some(Popup::Window(_, _))) {
-        if let Some(idx) = rt.panel.index_of("0") {
-            let res = rt
-                .panel
-                .dispatch_to(idx, WidgetEvent::Custom("open_de_settings".into()), &rt.theme);
-            if let EventResult::OpenPopup(win, spec) = res {
-                close_popup_cleanly(rt);
-                rt.de_settings_open = true;
-                rt.popup = Some(Popup::Window(win, spec));
-                if let Some(Popup::Window(p, _)) = rt.popup.as_mut() {
-                    p.render_if_dirty(&rt.theme);
-                }
-            }
-        }
-    }
-
     apply_menu_action(rt);
 
     if rt.panel.refresh_sizes() {
