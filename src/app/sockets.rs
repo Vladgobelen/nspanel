@@ -3,6 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use nstk::field::Invalidate;
+
 use crate::app::r#loop::menu_actions::apply_menu_action;
 use crate::app::runtime::Runtime;
 use crate::bridge::ipc::UnixStreamClient;
@@ -29,6 +31,7 @@ pub fn handle_socket(
     let is_disc = sock_rc.borrow().is_disconnected();
 
     let mut theme_updated = false;
+    let mut resized = false;
     if !frames.is_empty() {
         for frame in &frames {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(frame) {
@@ -47,6 +50,8 @@ pub fn handle_socket(
 
         if rt.panel.refresh_sizes() {
             rt.panel.rerender_all(&rt.theme);
+            rt.panel.root.invalidate(Invalidate::Recursive);
+            resized = true;
         }
 
         let _ = rt.lua.gc_step();
@@ -58,5 +63,5 @@ pub fn handle_socket(
         rt.panel.set_shared_socket(None);
     }
 
-    theme_updated || rt.panel.is_dirty()
+    theme_updated || resized || rt.panel.is_dirty()
 }
