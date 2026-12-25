@@ -45,6 +45,9 @@ pub fn apply_menu_action(rt: &mut Runtime) {
                 }
                 EventResult::OpenPopup(win, spec) => {
                     close_popup_cleanly(rt);
+                    if let Some(wid) = win.window_id() {
+                        let _ = rt.x11.grab_pointer(wid);
+                    }
                     rt.popup = Some(Popup::Window(win, spec));
                 }
                 EventResult::ClosePopup => {

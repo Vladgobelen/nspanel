@@ -1,4 +1,4 @@
-//! Главный триггерный poll-цикл панели (`PollTimeout::NONE`, ноль таймеров и поллинга).
+//! Главный триггерный poll-цикл панели (`PollTimeout::NONE`) с отладкой IPC/X11.
 
 pub mod menu_actions;
 pub mod panel_drag;
@@ -26,6 +26,12 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
         .bridge_path
         .parent()
         .and_then(|dir| DirWatcher::new(dir).ok());
+
+    eprintln!(
+        "[loop] starting poll loop, bridge_path={:?}, watcher={}",
+        rt.bridge_path,
+        sock_watcher.is_some()
+    );
 
     try_reconnect_bridge(rt, &mut socket, &mut reconnect_trigger);
 
@@ -83,7 +89,7 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
                     let t_r = fds
                         .get(trig_idx)
                         .and_then(|fd| fd.revents())
-                        .map(|r| r.contains(PollFlags::POLLIN))
+                        .map(|r| r.intersects(PollFlags::POLLIN | PollFlags::POLLERR))
                         .unwrap_or(false);
                     (x_r, s_r, d_r, t_r)
                 }
@@ -93,12 +99,15 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
         };
 
         if trigger_ready {
+            eprintln!("[loop] reconnect_trigger fired");
             reconnect_trigger.disarm();
         }
 
         if dir_ready {
             if let Some(ref dw) = sock_watcher {
-                dw.drain();
+                if dw.drain() {
+                    eprintln!("[loop] dir_watcher event in {:?}", rt.bridge_path.parent());
+                }
             }
         }
 
@@ -110,15 +119,18 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
             let dirty = handle_socket(rt, &mut socket);
             if dirty {
                 rt.tooltip_target = None;
+                let rect = nstk::Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
+                rt.panel.root.layout(rect);
                 rt.panel.render(&rt.theme);
                 rt.panel.root.clear_dirty();
             }
             if socket.is_none() {
+                eprintln!("[loop] socket became None after handle_socket, arming trigger");
                 reconnect_trigger.arm();
             }
         }
 
-        if socket.is_none() || dir_ready || trigger_ready {
+        if socket.is_none() && (dir_ready || trigger_ready) {
             try_reconnect_bridge(rt, &mut socket, &mut reconnect_trigger);
         }
 

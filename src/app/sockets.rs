@@ -1,4 +1,4 @@
-//! Чтение фреймов из общего сокета панели и рассылка виджетам + перехват пакета theme.
+//! Чтение фреймов из общего сокета панели, отладочное логирование и рассылка виджетам.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,14 +30,19 @@ pub fn handle_socket(
 
     let mut theme_updated = false;
     if !frames.is_empty() {
-        for frame in &frames {
+        eprintln!("[sockets] received {} frame(s) from nsbridge", frames.len());
+        for (idx, frame) in frames.iter().enumerate() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(frame) {
-                if val.get("type").and_then(|v| v.as_str()) == Some("theme") {
+                let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("<unknown>");
+                eprintln!("[sockets]   frame[{}]: type={:?} bytes={}", idx, msg_type, frame.len());
+                if msg_type == "theme" {
                     if let Some(data) = val.get("data") {
                         rt.apply_de_theme_json(data);
                         theme_updated = true;
                     }
                 }
+            } else {
+                eprintln!("[sockets]   frame[{}]: non-json ({} bytes)", idx, frame.len());
             }
         }
 
@@ -45,6 +50,7 @@ pub fn handle_socket(
         apply_menu_action(rt);
 
         if rt.panel.refresh_sizes() {
+            eprintln!("[sockets] panel widget sizes changed after frames, re-rendering");
             let panel_idx = rt.panel.panel_idx;
             let children = &mut rt.panel.root.children[panel_idx].children;
             for (i, w) in rt.panel.widgets.iter_mut().enumerate() {
@@ -57,7 +63,7 @@ pub fn handle_socket(
     }
 
     if is_disc {
-        eprintln!("[sockets] bridge socket disconnected, scheduling recovery");
+        eprintln!("[sockets] bridge socket disconnected (EOF/err), scheduling recovery");
         *socket = None;
         rt.panel.set_shared_socket(None);
     }

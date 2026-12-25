@@ -1,5 +1,4 @@
-//! Геометрия и раскладка: размеры, прямоугольники, `layout_items`,
-//! `apply_positions`, `normal_indices`.
+//! Геометрия и раскладка: размеры, прямоугольники, `apply_positions`, `normal_indices`.
 
 use nstk::{Field, Rect};
 
@@ -23,41 +22,6 @@ impl Panel {
         (0..self.widgets.len())
             .filter(|&i| self.widgets[i].layer() == 0)
             .collect()
-    }
-
-    #[allow(dead_code)]
-    pub fn layout_items(&self) -> Vec<(String, Rect, i32)> {
-        let vertical = self.is_vertical();
-        let panel_len = self.panel_len();
-        let thickness = self.panel_thickness() as i32;
-        let drag_from = self.widget_drag.map(|d| d.original_index);
-        let drag_strip = self.widget_drag.map(|d| d.strip).unwrap_or(0);
-
-        let fields = &self.root.children[self.panel_idx].children;
-        let mut out = Vec::with_capacity(self.widgets.len());
-        for i in 0..self.widgets.len() {
-            let layer = self.widgets[i].layer();
-            let f = &fields[i];
-
-            let (r, main_pos) = if layer > 0 {
-                let (w, h) = if vertical {
-                    (thickness, panel_len)
-                } else {
-                    (panel_len, thickness)
-                };
-                (Self::widget_rect(0, w, h, vertical), 0)
-            } else {
-                let main_pos = if Some(i) == drag_from {
-                    drag_strip
-                } else {
-                    self.positions[i]
-                };
-                (Self::widget_rect(main_pos, f.w, f.h, vertical), main_pos)
-            };
-
-            out.push((self.widgets[i].id().to_string(), r, main_pos));
-        }
-        out
     }
 
     pub fn normal_layout_without_drag(&self) -> (Vec<(String, Rect, i32)>, usize) {

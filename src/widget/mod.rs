@@ -105,10 +105,6 @@ pub trait Widget {
         false
     }
 
-    fn take_pending_action(&mut self) -> Option<String> {
-        None
-    }
-
     fn set_locked_state(&mut self, _panel_locked: bool, _widgets_locked: bool) {}
 
     fn set_panel_position(&mut self, _pos: PanelPosition, _field: &mut Field, _theme: &Theme) {}
