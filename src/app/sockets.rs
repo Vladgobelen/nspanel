@@ -48,6 +48,8 @@ pub fn handle_socket(
         if rt.panel.refresh_sizes() {
             rt.panel.rerender_all(&rt.theme);
         }
+
+        let _ = rt.lua.gc_step();
     }
 
     if is_disc {

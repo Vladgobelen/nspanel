@@ -20,6 +20,7 @@ pub fn close_popup_cleanly(rt: &mut Runtime) {
                 }
             }
         }
+        let _ = rt.lua.gc_step();
     }
 }
 
