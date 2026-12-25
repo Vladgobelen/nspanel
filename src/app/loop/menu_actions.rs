@@ -56,13 +56,7 @@ pub fn apply_menu_action(rt: &mut Runtime) {
                 _ => {}
             }
             if rt.panel.refresh_sizes() {
-                let panel_idx = rt.panel.panel_idx;
-                let children = &mut rt.panel.root.children[panel_idx].children;
-                for (i, w) in rt.panel.widgets.iter_mut().enumerate() {
-                    if let Some(field) = children.get_mut(i) {
-                        w.render(field, &rt.theme);
-                    }
-                }
+                rt.panel.rerender_all(&rt.theme);
             }
             rt.panel.render(&rt.theme);
         }

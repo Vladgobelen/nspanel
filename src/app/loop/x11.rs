@@ -291,7 +291,9 @@ fn handle_root_window_events(rt: &mut Runtime, ev: &Event, dragging_panel: bool)
                 e.width as i32,
                 e.height as i32,
             );
-            rt.panel.refresh_sizes();
+            if rt.panel.refresh_sizes() {
+                rt.panel.rerender_all(&rt.theme);
+            }
         }
     }
 }

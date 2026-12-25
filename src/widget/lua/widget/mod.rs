@@ -114,6 +114,7 @@ impl LuaWidget {
             return Err("widget.lua must return a table".into());
         };
         let state = lua.create_table()?;
+        state.set("socket", Value::Nil)?;
 
         let pos_str = match panel_position {
             PanelPosition::Top => "top",
@@ -193,8 +194,17 @@ impl LuaWidget {
                     incoming: Rc::clone(&self.incoming_frames),
                 },
             );
+            let _ = self.state.set(
+                "socket",
+                LuaSocket {
+                    widget_id: self.id.clone(),
+                    stream: Rc::clone(s),
+                    incoming: Rc::clone(&self.incoming_frames),
+                },
+            );
         } else {
             let _ = self.env.set("socket", Value::Nil);
+            let _ = self.state.set("socket", Value::Nil);
         }
     }
 

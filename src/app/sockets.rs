@@ -1,4 +1,4 @@
-//! Чтение фреймов из общего сокета панели, отладочное логирование и рассылка виджетам.
+//! Чтение фреймов из общего сокета панели и рассылка виджетам.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,19 +30,15 @@ pub fn handle_socket(
 
     let mut theme_updated = false;
     if !frames.is_empty() {
-        eprintln!("[sockets] received {} frame(s) from nsbridge", frames.len());
-        for (idx, frame) in frames.iter().enumerate() {
+        for frame in &frames {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(frame) {
-                let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("<unknown>");
-                eprintln!("[sockets]   frame[{}]: type={:?} bytes={}", idx, msg_type, frame.len());
+                let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if msg_type == "theme" {
                     if let Some(data) = val.get("data") {
                         rt.apply_de_theme_json(data);
                         theme_updated = true;
                     }
                 }
-            } else {
-                eprintln!("[sockets]   frame[{}]: non-json ({} bytes)", idx, frame.len());
             }
         }
 
@@ -50,15 +46,7 @@ pub fn handle_socket(
         apply_menu_action(rt);
 
         if rt.panel.refresh_sizes() {
-            eprintln!("[sockets] panel widget sizes changed after frames, re-rendering");
-            let panel_idx = rt.panel.panel_idx;
-            let children = &mut rt.panel.root.children[panel_idx].children;
-            for (i, w) in rt.panel.widgets.iter_mut().enumerate() {
-                if let Some(field) = children.get_mut(i) {
-                    w.render(field, &rt.theme);
-                }
-            }
-            rt.panel.root.invalidate(nstk::field::Invalidate::Recursive);
+            rt.panel.rerender_all(&rt.theme);
         }
     }
 

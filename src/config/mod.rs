@@ -1,3 +1,4 @@
+pub mod lua_edit;
 pub mod parse;
 pub mod save;
 pub mod widgets;
