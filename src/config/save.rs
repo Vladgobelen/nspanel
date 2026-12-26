@@ -222,9 +222,15 @@ pub fn remove_secondary_instance_dir(config_path: &Path) {
         return;
     };
     let panels_root = base_dir.join("panels");
-    if let Some(inst_dir) = config_path.parent() {
+    let target_dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("NSPANEL_CONFIG").and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf)));
+
+    if let Some(inst_dir) = target_dir {
         if inst_dir.starts_with(&panels_root) && inst_dir != panels_root {
-            let _ = std::fs::remove_dir_all(inst_dir);
+            let _ = std::fs::remove_dir_all(&inst_dir);
+            let _ = std::fs::remove_dir(&panels_root);
         }
     }
 }

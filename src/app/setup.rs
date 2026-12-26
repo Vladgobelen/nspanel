@@ -1,5 +1,6 @@
 //! `Runtime::setup` — инициализация окна панели, загрузка виджетов и восстановление дочерних панелей.
 
+use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 
@@ -88,14 +89,22 @@ impl Runtime {
     }
 }
 
+pub fn spawn_detached_panel(exe: &Path, cfg_path: &Path) {
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg("exec \"$1\" >/dev/null 2>&1 &")
+        .arg("sh")
+        .arg(exe)
+        .env("NSPANEL_CONFIG", cfg_path)
+        .status();
+}
+
 fn spawn_secondary_panels() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     for cfg_path in list_secondary_instance_configs() {
-        let _ = Command::new(&exe)
-            .env("NSPANEL_CONFIG", cfg_path)
-            .spawn();
+        spawn_detached_panel(&exe, &cfg_path);
     }
 }
 

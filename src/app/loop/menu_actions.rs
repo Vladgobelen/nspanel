@@ -1,12 +1,12 @@
 //! Выполнение команд `PanelCommand` для самой панели.
 
-use std::process::Command;
 use std::rc::Rc;
 
 use nstk::field::Invalidate;
 use nstk::Field;
 
 use crate::app::runtime::Runtime;
+use crate::app::setup::spawn_detached_panel;
 use crate::bridge::ipc::build_frame;
 use crate::config::save::{
     copy_dir_recursive, create_instance_config, find_widget_template_dir, save_all_locked_state,
@@ -82,16 +82,19 @@ pub fn flush_panel_commands(rt: &mut Runtime) {
                         rt.widgets_locked,
                     ) {
                         if let Ok(exe) = std::env::current_exe() {
-                            let _ = Command::new(exe)
-                                .env("NSPANEL_CONFIG", cfg_path)
-                                .spawn();
+                            spawn_detached_panel(&exe, &cfg_path);
                         }
                     }
                 }
                 PanelCommand::ClosePanel => {
                     rt.panel.close_all_overlays();
+                    rt.edge_sensor.hide();
                     let _ = rt.panel.root.clear_strut();
                     let _ = rt.panel.root.hide();
+                    {
+                        let conn = rt.x11.conn.borrow();
+                        let _ = x11rb::connection::Connection::flush(&*conn);
+                    }
                     rt.config.remove_if_secondary();
                     std::process::exit(0);
                 }
