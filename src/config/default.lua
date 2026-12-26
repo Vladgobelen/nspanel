@@ -5,6 +5,8 @@ return {
     panel = {
         height = 32,
         position = "top",       -- "top" | "bottom" | "left" | "right"
+        centered = false,
+        auto_hide = false,
         show_borders = true,
         panel_locked = true,
         widgets_locked = true,

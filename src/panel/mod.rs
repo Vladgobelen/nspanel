@@ -1,4 +1,4 @@
-//! Панель: `root` (Dock-окно) + `panel_field` + `widgets`.
+//! Панель: `root` (Dock-окно) + `panel_field` + `widgets` (только геометрия и раскладка).
 
 pub mod drag_ctrl;
 pub mod input;
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use nstk::{Field, Rect};
 
 use crate::config::widgets::WidgetPrefs;
-use crate::widget::Widget;
+use crate::widget::PanelWidget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelPosition {
@@ -24,11 +24,14 @@ pub enum PanelPosition {
 pub struct Panel {
     pub root: Field,
     pub panel_idx: usize,
-    pub widgets: Vec<Box<dyn Widget>>,
+    pub widgets: Vec<PanelWidget>,
     pub positions: Vec<i32>,
     pub prefs: HashMap<String, WidgetPrefs>,
     pub position: PanelPosition,
+    pub centered: bool,
+    pub auto_hide: bool,
     pub show_borders: bool,
+    pub panel_locked: bool,
     pub widgets_locked: bool,
     pub widget_drag: Option<layout::drag::WidgetDragState>,
     pub insert_line: bool,
@@ -44,7 +47,10 @@ impl Panel {
             positions: Vec::new(),
             prefs: HashMap::new(),
             position,
+            centered: false,
+            auto_hide: false,
             show_borders: true,
+            panel_locked: true,
             widgets_locked: true,
             widget_drag: None,
             insert_line: false,
@@ -64,12 +70,24 @@ impl Panel {
         self.root.rect()
     }
 
-    pub fn add_widget(&mut self, widget: Box<dyn Widget>, field: Field) -> usize {
+    pub fn add_widget(&mut self, widget: PanelWidget, field: Field) -> usize {
         let idx = self.widgets.len();
         self.widgets.push(widget);
         self.root.children[self.panel_idx].add_child(field);
         self.positions.push(0);
         idx
+    }
+
+    pub fn remove_widget_at(&mut self, idx: usize) -> Option<String> {
+        if idx >= self.widgets.len() {
+            return None;
+        }
+        let id = self.widgets[idx].id().to_string();
+        self.widgets.remove(idx);
+        self.positions.remove(idx);
+        self.root.children[self.panel_idx].remove_child(idx);
+        self.prefs.remove(&id);
+        Some(id)
     }
 
     pub fn index_of(&self, id: &str) -> Option<usize> {
@@ -88,6 +106,16 @@ impl Panel {
     pub fn panel_thickness(&self) -> u32 {
         let pf = self.panel_field();
         if self.is_vertical() { pf.w as u32 } else { pf.h as u32 }
+    }
+
+    pub fn content_length(&self) -> i32 {
+        let vertical = self.is_vertical();
+        let fields = &self.root.children[self.panel_idx].children;
+        let mut total = 0i32;
+        for &i in &self.normal_indices() {
+            total += Self::field_size(fields, i, vertical);
+        }
+        total.max(32)
     }
 
     pub fn refresh_sizes(&mut self) -> bool {
@@ -112,9 +140,19 @@ impl Panel {
         any
     }
 
-    pub fn set_locked_state(&mut self, panel_locked: bool, widgets_locked: bool) {
-        for w in &mut self.widgets {
-            w.set_locked_state(panel_locked, widgets_locked);
+    pub fn sync_flags(
+        &mut self,
+        panel_locked: bool,
+        widgets_locked: bool,
+        centered: bool,
+        auto_hide: bool,
+    ) {
+        self.panel_locked = panel_locked;
+        self.centered = centered;
+        self.auto_hide = auto_hide;
+        self.widgets_locked = widgets_locked;
+        for w in &self.widgets {
+            w.set_host_flags(panel_locked, widgets_locked, centered, auto_hide);
         }
         let panel_children = &mut self.root.children[self.panel_idx].children;
         for field in panel_children.iter() {

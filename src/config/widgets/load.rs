@@ -1,16 +1,18 @@
-//! Загрузка виджетов: чтение папки `widgets/` и парсинг `config.lua`
-//! каждого виджета в `WidgetEntry` с использованием общего `mlua::Lua`.
+//! Загрузка конфигов виджетов через `nstk::lua::eval_config_file`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use mlua::{Lua, Table};
+use nstk::lua::{eval_config_file, ConfigValue, ScriptEngine};
 
 use super::{ParamValue, Side, WidgetEntry, WidgetPrefs, WidgetsConfig};
 
 impl WidgetsConfig {
-    pub fn load(lua: &Lua, dir: PathBuf) -> Result<Self, std::io::Error> {
+    pub fn load(dir: PathBuf) -> Result<Self, std::io::Error> {
         std::fs::create_dir_all(&dir)?;
+        let lua = nstk::lua::create_engine(&[])
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
         let mut entries = Vec::new();
         let mut prefs = HashMap::new();
 
@@ -27,10 +29,6 @@ impl WidgetsConfig {
 
             let config_path = path.join("config.lua");
             if !config_path.exists() {
-                eprintln!(
-                    "[config] widget '{}' has no config.lua, skipping",
-                    dir_name
-                );
                 continue;
             }
 
@@ -39,88 +37,89 @@ impl WidgetsConfig {
                 if p.exists() { Some(p) } else { None }
             };
 
-            match load_one(lua, &dir_name, &config_path, widget_path) {
-                Ok(e) => {
-                    prefs.insert(e.id.clone(), e.prefs);
-                    entries.push(e);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[config] failed to load widget '{}': {}",
-                        dir_name, e
-                    );
-                }
+            if let Ok(e) = load_one(&lua, &dir_name, &config_path, widget_path) {
+                prefs.insert(e.id.clone(), e.prefs);
+                entries.push(e);
             }
         }
 
         entries.sort_by(|a, b| a.id.cmp(&b.id));
-
         Ok(Self { dir, entries, prefs })
+    }
+
+    pub fn load_dir_entry(path: &Path) -> Result<WidgetEntry, Box<dyn std::error::Error>> {
+        let lua = nstk::lua::create_engine(&[])?;
+        let dir_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("widget");
+        let config_path = path.join("config.lua");
+        let widget_path = {
+            let p = path.join("widget.lua");
+            if p.exists() { Some(p) } else { None }
+        };
+        load_one(&lua, dir_name, &config_path, widget_path)
     }
 }
 
 fn load_one(
-    lua: &Lua,
+    lua: &ScriptEngine,
     dir_name: &str,
     config_path: &Path,
     widget_path: Option<PathBuf>,
-) -> Result<WidgetEntry, mlua::Error> {
-    let env = lua.create_table()?;
-    let meta = lua.create_table()?;
-    meta.set("__index", lua.globals())?;
-    env.set_metatable(Some(meta))?;
+) -> Result<WidgetEntry, Box<dyn std::error::Error>> {
+    let t = eval_config_file(lua, config_path)?;
 
-    let chunk = lua.load(config_path).set_environment(env).into_function()?;
-    let t: Table = chunk.call(())?;
+    let id = t
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(dir_name)
+        .to_string();
 
-    let id: String = match t.get::<String>("id") {
-        Ok(s) if !s.is_empty() => s,
-        _ => dir_name.to_string(),
-    };
-
-    let type_name: Option<String> = t.get("type").ok();
-    let side_s: String = t.get("side").unwrap_or_else(|_| "left".into());
-    let side = match side_s.as_str() {
+    let type_name = t.get("type").and_then(|v| v.as_str()).map(String::from);
+    let side_s = t.get("side").and_then(|v| v.as_str()).unwrap_or("left");
+    let side = match side_s {
         "right" => Side::Right,
         _ => Side::Left,
     };
-    let priority: u32 = t.get("priority").unwrap_or(u32::MAX);
+    let priority = t
+        .get("priority")
+        .and_then(|v| v.as_i64())
+        .map(|n| n.max(0) as u32)
+        .unwrap_or(u32::MAX);
     let prefs = WidgetPrefs { side, priority };
-    let enabled: bool = t.get("enabled").unwrap_or(true);
-    let tooltip_enabled: bool = t.get("tooltip_enabled").unwrap_or(true);
+    let enabled = t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let tooltip_enabled = t
+        .get("tooltip_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     let mut hotkeys: HashMap<String, String> = HashMap::new();
-    if let Ok(hk_tbl) = t.get::<Table>("hotkeys") {
-        for pair in hk_tbl.pairs::<String, String>() {
-            if let Ok((action, combo)) = pair {
+    if let Some(hk_tbl) = t.get("hotkeys").and_then(|v| v.as_table()) {
+        for (action, val) in hk_tbl {
+            if let Some(combo) = val.as_str() {
                 let c = combo.trim();
                 if !action.is_empty() && !c.is_empty() {
-                    hotkeys.insert(action, c.to_string());
+                    hotkeys.insert(action.clone(), c.to_string());
                 }
             }
         }
     }
 
     let mut params: HashMap<String, ParamValue> = HashMap::new();
-    for pair in t.pairs::<String, mlua::Value>() {
-        let (k, v) = pair?;
-        if k == "id"
-            || k == "type"
-            || k == "side"
-            || k == "priority"
-            || k == "enabled"
-            || k == "tooltip_enabled"
-            || k == "hotkeys"
-        {
+    for (k, v) in t {
+        if matches!(
+            k.as_str(),
+            "id" | "type" | "side" | "priority" | "enabled" | "tooltip_enabled" | "hotkeys"
+        ) {
             continue;
         }
         let pv = match v {
-            mlua::Value::Integer(i) => Some(ParamValue::Int(i)),
-            mlua::Value::Number(n) => Some(ParamValue::Float(n)),
-            mlua::Value::String(s) => {
-                Some(ParamValue::Str(s.to_str().map(|x| x.to_string()).unwrap_or_default()))
-            }
-            mlua::Value::Boolean(b) => Some(ParamValue::Bool(b)),
+            ConfigValue::Int(i) => Some(ParamValue::Int(i)),
+            ConfigValue::Float(n) => Some(ParamValue::Float(n)),
+            ConfigValue::Str(s) => Some(ParamValue::Str(s)),
+            ConfigValue::Bool(b) => Some(ParamValue::Bool(b)),
             _ => None,
         };
         if let Some(pv) = pv {

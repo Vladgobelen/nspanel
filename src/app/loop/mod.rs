@@ -1,8 +1,7 @@
-//! Главный триггерный poll-цикл панели (`PollTimeout::NONE`) с отладкой IPC/X11.
+//! Главный триггерный poll-цикл панели (`PollTimeout::NONE`).
 
 pub mod menu_actions;
 pub mod panel_drag;
-pub mod popup;
 pub mod widget_drag;
 pub mod x11;
 
@@ -14,7 +13,7 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nstk::DirWatcher;
 
 use crate::app::reconnect::{try_reconnect_bridge, BridgeReconnectTrigger};
-use crate::app::runtime::{Popup, Runtime};
+use crate::app::runtime::Runtime;
 use crate::app::sockets::handle_socket;
 use crate::bridge::ipc::UnixStreamClient;
 
@@ -27,16 +26,19 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .and_then(|dir| DirWatcher::new(dir).ok());
 
-    eprintln!(
-        "[loop] starting poll loop, bridge_path={:?}, watcher={}",
-        rt.bridge_path,
-        sock_watcher.is_some()
-    );
-
     try_reconnect_bridge(rt, &mut socket, &mut reconnect_trigger);
+    rt.shared_socket = socket.as_ref().map(Rc::clone);
 
-    rt.panel.render(&rt.theme);
-    rt.panel.set_locked_state(rt.panel_locked, rt.widgets_locked);
+    if !rt.panel_hidden {
+        rt.panel.render(&rt.theme);
+    }
+    rt.panel.sync_flags(
+        rt.panel_locked,
+        rt.widgets_locked,
+        rt.panel_centered,
+        rt.auto_hide,
+    );
+    rt.sync_host_state();
 
     let mut dragging_panel = false;
 
@@ -99,15 +101,12 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
         };
 
         if trigger_ready {
-            eprintln!("[loop] reconnect_trigger fired");
             reconnect_trigger.disarm();
         }
 
         if dir_ready {
             if let Some(ref dw) = sock_watcher {
-                if dw.drain() {
-                    eprintln!("[loop] dir_watcher event in {:?}", rt.bridge_path.parent());
-                }
+                let _ = dw.drain();
             }
         }
 
@@ -117,25 +116,28 @@ pub fn run(rt: &mut Runtime) -> Result<(), Box<dyn std::error::Error>> {
 
         if socket_ready {
             let dirty = handle_socket(rt, &mut socket);
+            rt.shared_socket = socket.as_ref().map(Rc::clone);
             if dirty {
-                rt.tooltip_target = None;
                 let rect = nstk::Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
                 rt.panel.root.layout(rect);
-                rt.panel.render(&rt.theme);
+                if !rt.panel_hidden {
+                    rt.panel.render(&rt.theme);
+                }
                 rt.panel.root.clear_dirty();
             }
             if socket.is_none() {
-                eprintln!("[loop] socket became None after handle_socket, arming trigger");
                 reconnect_trigger.arm();
             }
         }
 
         if socket.is_none() && (dir_ready || trigger_ready) {
             try_reconnect_bridge(rt, &mut socket, &mut reconnect_trigger);
+            rt.shared_socket = socket.as_ref().map(Rc::clone);
         }
 
-        if let Some(Popup::Window(p, _)) = rt.popup.as_mut() {
-            p.render_if_dirty(&rt.theme);
+        if !rt.panel_hidden {
+            rt.panel.render_widget_overlays(&rt.theme);
         }
+        rt.evaluate_auto_hide(dragging_panel);
     }
 }

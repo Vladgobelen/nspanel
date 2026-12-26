@@ -1,80 +1,101 @@
-//! `Runtime::setup` — инициализация окна панели и загрузка виджетов.
+//! `Runtime::setup` — инициализация окна панели, загрузка виджетов и восстановление дочерних панелей.
 
-use std::cell::RefCell;
+use std::process::Command;
 use std::rc::Rc;
 
-use mlua::Lua;
 use nstk::edge_corner_radii;
 use nstk::field::{Anchor, Scale, Theme};
 use nstk::font::Font;
-use nstk::popup_menu::PopupStyle;
 use nstk::x11::window::WindowType;
 use nstk::x11::X11Backend;
-use nstk::{Color, Field, TooltipStyle};
+use nstk::{Color, Field};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
 
+use crate::app::autohide::{edge_sensor_rect, EdgeSensor};
 use crate::app::geometry::{panel_rect_for, position_str};
-use crate::app::runtime::{MenuAction, Runtime};
+use crate::app::runtime::Runtime;
 use crate::bridge::connect::socket_path;
+use crate::config::save::list_secondary_instance_configs;
 use crate::config::Config;
 use crate::panel::Panel;
-use crate::widget;
-use crate::widget::lua::hotkeys::WidgetHotkeys;
+use crate::widget::{PanelWidget, WidgetHost};
 
 impl Runtime {
     pub fn setup() -> Result<Self, Box<dyn std::error::Error>> {
-        let (x11, screen_w, screen_h) = setup_x11()?;
-        let lua = widget::lua::create_shared_lua(Rc::clone(&x11))?;
-        let config = Config::load_default(&lua)?;
+        let is_primary = std::env::var_os("NSPANEL_CONFIG").is_none();
+
+        let (x11, screen_w, screen_h, atom_panel_locked, atom_widgets_locked) = setup_x11()?;
+        let config = Config::load_default()?;
+        let host = WidgetHost::new(config.widgets.dir.clone())?;
         let theme = setup_theme(&config)?;
-        let menu_action = Rc::new(RefCell::new(MenuAction::default()));
         let mut panel = setup_panel(&config, &theme, Rc::clone(&x11), screen_w, screen_h)?;
-        setup_widgets(
-            Rc::clone(&lua),
-            &config,
-            &theme,
-            Rc::clone(&x11),
-            &mut panel,
-            Rc::clone(&menu_action),
-        );
+        setup_widgets(&host, &config, &theme, Rc::clone(&x11), &mut panel);
+
         let bridge_path = socket_path();
         let position = panel.position;
 
         let panel_locked = config.panel.panel_locked;
         let widgets_locked = config.panel.widgets_locked;
-        panel.set_locked_state(panel_locked, widgets_locked);
+        let panel_centered = config.panel.centered;
+        let auto_hide = config.panel.auto_hide;
+        panel.sync_flags(panel_locked, widgets_locked, panel_centered, auto_hide);
 
-        let mut popup_style = PopupStyle::default();
-        popup_style.bg = theme.bg;
-        popup_style.text_color = theme.fg;
-
-        let mut tooltip_style = TooltipStyle::default();
-        tooltip_style.bg = theme.bg;
-        tooltip_style.text_color = theme.fg;
+        let sensor_rect = edge_sensor_rect(position, panel.area(), screen_w, screen_h);
+        let edge_sensor = EdgeSensor::new(Rc::clone(&x11), sensor_rect)?;
+        edge_sensor.enable_root_substructure_watch();
 
         let mut rt = Self {
-            lua,
+            host,
             x11,
             panel,
-            hotkeys: WidgetHotkeys::default(),
-            popup: None,
-            tooltip: None,
-            tooltip_target: None,
-            menu_action,
             config,
             theme,
-            popup_style,
-            tooltip_style,
             position,
             panel_locked,
             widgets_locked,
+            panel_centered,
+            auto_hide,
+            panel_hidden: false,
+            pointer_inside_panel: false,
+            edge_sensor,
             screen_w,
             screen_h,
             bridge_path,
+            shared_socket: None,
+            atom_panel_locked,
+            atom_widgets_locked,
         };
-        rt.rebind_all_hotkeys();
+        if rt.panel_centered || rt.auto_hide {
+            rt.sync_panel_window_geometry();
+            rt.panel.reflow();
+        }
+
+        if is_primary {
+            rt.publish_lock_atoms();
+            rt.sync_host_state();
+            spawn_secondary_panels();
+        } else {
+            rt.sync_locks_from_x11();
+            rt.sync_host_state();
+        }
+
+        if rt.auto_hide {
+            rt.conceal_panel();
+        }
+
         Ok(rt)
+    }
+}
+
+fn spawn_secondary_panels() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    for cfg_path in list_secondary_instance_configs() {
+        let _ = Command::new(&exe)
+            .env("NSPANEL_CONFIG", cfg_path)
+            .spawn();
     }
 }
 
@@ -88,18 +109,25 @@ fn setup_theme(config: &Config) -> Result<Theme, Box<dyn std::error::Error>> {
     })
 }
 
-fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32), Box<dyn std::error::Error>> {
+fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32, u32, u32), Box<dyn std::error::Error>> {
     let x11 = Rc::new(X11Backend::new()?);
-    {
+    let (atom_panel_locked, atom_widgets_locked) = {
         let conn = x11.conn.borrow();
         let _ = conn.change_window_attributes(
             x11.root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
         );
+        let a_pl = conn.intern_atom(false, b"_NSPANEL_LOCKED")?.reply()?.atom;
+        let a_wl = conn
+            .intern_atom(false, b"_NSPANEL_WIDGETS_LOCKED")?
+            .reply()?
+            .atom;
         let _ = conn.flush();
-    }
+        (a_pl, a_wl)
+    };
     let (sw, sh) = x11.screen_size();
-    Ok((x11, sw as i32, sh as i32))
+    Ok((x11, sw as i32, sh as i32, atom_panel_locked, atom_widgets_locked))
 }
 
 fn setup_panel(
@@ -127,21 +155,25 @@ fn setup_panel(
     root.set_bg(Some(theme.bg));
     root.set_border_radius_each(tl, tr, br, bl);
 
-    let edge = match position {
-        crate::panel::PanelPosition::Top => 2u32,
-        crate::panel::PanelPosition::Bottom => 3,
-        crate::panel::PanelPosition::Left => 0,
-        crate::panel::PanelPosition::Right => 1,
-    };
-    let length = if matches!(
-        position,
-        crate::panel::PanelPosition::Top | crate::panel::PanelPosition::Bottom
-    ) {
-        screen_w as u32
+    if config.panel.auto_hide {
+        let _ = root.clear_strut();
     } else {
-        screen_h as u32
-    };
-    root.set_strut(edge, thickness as u32, length)?;
+        let edge = match position {
+            crate::panel::PanelPosition::Top => 2u32,
+            crate::panel::PanelPosition::Bottom => 3,
+            crate::panel::PanelPosition::Left => 0,
+            crate::panel::PanelPosition::Right => 1,
+        };
+        let length = if matches!(
+            position,
+            crate::panel::PanelPosition::Top | crate::panel::PanelPosition::Bottom
+        ) {
+            screen_w as u32
+        } else {
+            screen_h as u32
+        };
+        root.set_strut(edge, thickness as u32, length)?;
+    }
 
     if config.panel.panel_locked {
         root.lock_drag();
@@ -149,7 +181,9 @@ fn setup_panel(
         root.unlock_drag();
     }
 
-    root.show()?;
+    if !config.panel.auto_hide {
+        root.show()?;
+    }
 
     let mut panel_field = Field::new(0, 0, area.w, area.h);
     panel_field.set_bg(Some(theme.bg));
@@ -160,6 +194,8 @@ fn setup_panel(
     let panel_idx = root.add_child(panel_field);
 
     let mut panel = Panel::new(root, panel_idx, position);
+    panel.centered = config.panel.centered;
+    panel.auto_hide = config.panel.auto_hide;
     panel.show_borders = config.panel.show_borders;
     panel.widgets_locked = config.panel.widgets_locked;
 
@@ -167,22 +203,14 @@ fn setup_panel(
 }
 
 fn setup_widgets(
-    lua: Rc<Lua>,
+    host: &WidgetHost,
     config: &Config,
     theme: &Theme,
     x11: Rc<X11Backend>,
     panel: &mut Panel,
-    menu_action: Rc<RefCell<MenuAction>>,
 ) {
     for entry in &config.widgets.entries {
-        let mut w = match widget::create(
-            Rc::clone(&lua),
-            entry,
-            theme,
-            Rc::clone(&x11),
-            panel.position,
-            Rc::clone(&menu_action),
-        ) {
+        let mut w = match PanelWidget::load(host, entry, theme, Rc::clone(&x11), panel.position) {
             Some(w) => w,
             None => continue,
         };
@@ -198,9 +226,7 @@ fn setup_widgets(
             field.unlock_drag();
         }
 
-        let id = w.id().to_string();
-        let idx = panel.add_widget(w, field);
-        eprintln!("[setup] added widget '{}' (idx = {})", id, idx);
+        panel.add_widget(w, field);
     }
 
     panel.apply_prefs(&config.widgets.prefs);

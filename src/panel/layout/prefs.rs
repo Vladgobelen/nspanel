@@ -1,10 +1,9 @@
-//! `side`/`priority`: `apply_prefs`, `prefs_for_current`, `reflow`,
-//! `split_by_side`.
+//! `side`/`priority`: `apply_prefs`, `prefs_for_current`, `reflow`, `split_by_side`.
 
 use std::collections::HashMap;
 
 use crate::config::widgets::{Side, WidgetPrefs};
-use crate::widget::Widget;
+use crate::widget::PanelWidget;
 
 use super::super::Panel;
 
@@ -18,15 +17,27 @@ impl Panel {
 
         let fields = &self.root.children[self.panel_idx].children;
         let mut positions = vec![0i32; self.widgets.len()];
-        let mut cursor = 0i32;
-        for &i in &left {
-            positions[i] = cursor;
-            cursor += Self::field_size(fields, i, vertical);
-        }
-        let mut cursor = panel_len;
-        for &i in &right {
-            cursor -= Self::field_size(fields, i, vertical);
-            positions[i] = cursor;
+        if self.centered {
+            let mut cursor = 0i32;
+            for &i in &left {
+                positions[i] = cursor;
+                cursor += Self::field_size(fields, i, vertical);
+            }
+            for &i in right.iter().rev() {
+                positions[i] = cursor;
+                cursor += Self::field_size(fields, i, vertical);
+            }
+        } else {
+            let mut cursor = 0i32;
+            for &i in &left {
+                positions[i] = cursor;
+                cursor += Self::field_size(fields, i, vertical);
+            }
+            let mut cursor = panel_len;
+            for &i in &right {
+                cursor -= Self::field_size(fields, i, vertical);
+                positions[i] = cursor;
+            }
         }
         self.positions = positions;
         self.apply_positions();
@@ -61,7 +72,10 @@ impl Panel {
         for (prio, (i, _)) in left.iter().enumerate() {
             out.insert(
                 self.widgets[*i].id().to_string(),
-                WidgetPrefs { side: Side::Left, priority: prio as u32 },
+                WidgetPrefs {
+                    side: Side::Left,
+                    priority: prio as u32,
+                },
             );
         }
 
@@ -69,7 +83,10 @@ impl Panel {
         for (prio, (i, _)) in right.iter().enumerate() {
             out.insert(
                 self.widgets[*i].id().to_string(),
-                WidgetPrefs { side: Side::Right, priority: prio as u32 },
+                WidgetPrefs {
+                    side: Side::Right,
+                    priority: prio as u32,
+                },
             );
         }
         out
@@ -82,36 +99,43 @@ impl Panel {
         let normal = self.normal_indices();
 
         let fields = &self.root.children[self.panel_idx].children;
-        let mut left: Vec<usize> = Vec::new();
-        let mut right: Vec<usize> = Vec::new();
-        for &i in &normal {
-            let pos = self.positions[i];
-            let size = Self::field_size(fields, i, vertical);
-            let center = pos + size / 2;
-            if center < mid {
-                left.push(i);
-            } else {
-                right.push(i);
-            }
-        }
-
         let mut out = self.positions.clone();
 
-        left.sort_by_key(|&i| self.positions[i]);
-        let mut cursor = 0i32;
-        for &i in &left {
-            out[i] = cursor;
-            cursor += Self::field_size(fields, i, vertical);
-        }
+        if self.centered {
+            let mut ordered = normal.clone();
+            ordered.sort_by_key(|&i| self.positions[i]);
+            let mut cursor = 0i32;
+            for &i in &ordered {
+                out[i] = cursor;
+                cursor += Self::field_size(fields, i, vertical);
+            }
+        } else {
+            let mut left: Vec<usize> = Vec::new();
+            let mut right: Vec<usize> = Vec::new();
+            for &i in &normal {
+                let pos = self.positions[i];
+                let size = Self::field_size(fields, i, vertical);
+                let center = pos + size / 2;
+                if center < mid {
+                    left.push(i);
+                } else {
+                    right.push(i);
+                }
+            }
 
-        // right: priority=0 — ближе к краю (больше pos). Сортируем по pos
-        // убыванию, чтобы priority=0 остался с большим pos. НЕ `rev()`:
-        // `rev()` переворачивает и ломает восстановление из config.lua.
-        right.sort_by_key(|&i| std::cmp::Reverse(self.positions[i]));
-        let mut cursor = panel_len;
-        for &i in &right {
-            cursor -= Self::field_size(fields, i, vertical);
-            out[i] = cursor;
+            left.sort_by_key(|&i| self.positions[i]);
+            let mut cursor = 0i32;
+            for &i in &left {
+                out[i] = cursor;
+                cursor += Self::field_size(fields, i, vertical);
+            }
+
+            right.sort_by_key(|&i| std::cmp::Reverse(self.positions[i]));
+            let mut cursor = panel_len;
+            for &i in &right {
+                cursor -= Self::field_size(fields, i, vertical);
+                out[i] = cursor;
+            }
         }
 
         for i in 0..self.widgets.len() {
@@ -124,9 +148,8 @@ impl Panel {
     }
 }
 
-/// `left` и `right` — по возрастанию `priority`.
 pub fn split_by_side(
-    widgets: &[Box<dyn Widget>],
+    widgets: &[PanelWidget],
     prefs: &HashMap<String, WidgetPrefs>,
     normal: &[usize],
 ) -> (Vec<usize>, Vec<usize>) {

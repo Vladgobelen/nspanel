@@ -1,139 +1,15 @@
-//! Чтение и диспетчеризация X11-событий панели + глобальные хоткеи виджетов.
+//! Чтение X11-событий и передача их в панель и виджеты `nstk`.
 
-use std::rc::Rc;
-
-use mlua::Table;
 use nstk::field::Invalidate;
 use nstk::geometry::Rect;
-use nstk::lua::sync_popup_from_table;
-use nstk::{PopupPlacement, Tooltip};
 use x11rb::protocol::xproto::MotionNotifyEvent;
 use x11rb::protocol::Event;
 
-use crate::app::runtime::{Popup, Runtime};
-use crate::panel::PanelPosition;
-use crate::widget::{EventResult, WidgetEvent};
+use crate::app::runtime::Runtime;
 
+use super::menu_actions::flush_panel_commands;
 use super::panel_drag::handle_panel_drag;
-use super::popup::{close_popup_cleanly, handle_popup_event};
 use super::widget_drag::handle_widget_drag;
-
-pub fn hide_tooltip(rt: &mut Runtime) {
-    rt.tooltip_target = None;
-    if let Some(tt) = rt.tooltip.as_mut() {
-        tt.hide();
-    }
-}
-
-fn is_capturing_hotkey(rt: &Runtime) -> bool {
-    matches!(
-        rt.popup.as_ref(),
-        Some(Popup::Window(win, _)) if win.is_capturing_combo()
-    )
-}
-
-pub fn refresh_open_popup_after_hotkey(rt: &mut Runtime) {
-    if let Some(Popup::Window(p, Some((tbl_key, state_key)))) = rt.popup.as_mut() {
-        if let (Ok(tbl), Ok(st)) = (
-            rt.lua.registry_value::<Table>(tbl_key),
-            rt.lua.registry_value::<Table>(state_key),
-        ) {
-            if let Ok(on_sync) = tbl.get::<mlua::Function>("on_sync") {
-                let _ = on_sync.call::<()>(&st);
-            }
-            sync_popup_from_table(&tbl, &mut p.field, Some(&st));
-            p.field.invalidate(Invalidate::Recursive);
-            p.render_if_dirty(&rt.theme);
-        }
-    }
-}
-
-fn update_tooltip_at(rt: &mut Runtime, root_x: i32, root_y: i32) {
-    if rt.popup.is_some() || rt.panel.widget_drag.is_some() {
-        hide_tooltip(rt);
-        return;
-    }
-
-    let area = rt.panel.area();
-    if !area.contains(root_x, root_y) {
-        hide_tooltip(rt);
-        return;
-    }
-
-    let lx = root_x - area.x;
-    let ly = root_y - area.y;
-    let Some(idx) = rt.panel.widget_index_at(lx, ly) else {
-        hide_tooltip(rt);
-        return;
-    };
-
-    let (wlx, wly) = rt.panel.local_at(idx, lx, ly);
-    let widget_field = &rt.panel.panel_field().children[idx];
-    let mut anchor = Rect::new(
-        area.x + widget_field.x,
-        area.y + widget_field.y,
-        widget_field.w,
-        widget_field.h,
-    );
-    for child in widget_field.children.iter().rev() {
-        if child.visible && child.rect().contains(wlx, wly) {
-            anchor = Rect::new(
-                area.x + widget_field.x + child.x,
-                area.y + widget_field.y + child.y,
-                child.w,
-                child.h,
-            );
-            break;
-        }
-    }
-
-    let target = (idx, anchor);
-    if rt.tooltip_target == Some(target) {
-        return;
-    }
-    rt.tooltip_target = Some(target);
-
-    let Some(lines) = rt.panel.widgets[idx].tooltip(wlx, wly) else {
-        if let Some(tt) = rt.tooltip.as_mut() {
-            tt.hide();
-        }
-        return;
-    };
-    if lines.is_empty() {
-        if let Some(tt) = rt.tooltip.as_mut() {
-            tt.hide();
-        }
-        return;
-    }
-
-    let placement = match rt.panel.position {
-        PanelPosition::Top => PopupPlacement::Bottom,
-        PanelPosition::Bottom => PopupPlacement::Top,
-        PanelPosition::Left => PopupPlacement::Right,
-        PanelPosition::Right => PopupPlacement::Left,
-    };
-
-    if rt.tooltip.is_none() {
-        let Ok(tt) = Tooltip::new(Rc::clone(&rt.x11), rt.tooltip_style) else {
-            return;
-        };
-        rt.tooltip = Some(tt);
-    }
-
-    if let Some(tt) = rt.tooltip.as_mut() {
-        tt.set_style(rt.tooltip_style);
-        let _ = tt.show_near(anchor, placement, 4, lines.join("\n"), &rt.theme);
-    }
-}
-
-fn flush_pending_motion(rt: &mut Runtime, pending: &mut Option<MotionNotifyEvent>) {
-    if let Some(e) = pending.take() {
-        let mx = e.root_x as i32;
-        let my = e.root_y as i32;
-        dispatch_to_widgets(rt, &Event::MotionNotify(e));
-        update_tooltip_at(rt, mx, my);
-    }
-}
 
 pub fn handle_x11_events(
     rt: &mut Runtime,
@@ -142,27 +18,53 @@ pub fn handle_x11_events(
     let mut pending_motion: Option<MotionNotifyEvent> = None;
 
     while let Some(ev) = rt.x11.poll_event()? {
-        if !is_capturing_hotkey(rt) {
-            if let Event::KeyPress(e) = &ev {
-                if let Some((w_idx, action)) = rt.hotkeys.match_event(e.detail, u16::from(e.state)) {
-                    let res = rt
-                        .panel
-                        .dispatch_to(w_idx, WidgetEvent::Hotkey(action), &rt.theme);
-                    if res.needs_render() {
-                        rt.panel.render(&rt.theme);
-                        rt.panel.root.clear_dirty();
-                    }
-                    refresh_open_popup_after_hotkey(rt);
-                    continue;
-                }
+        if let Event::EnterNotify(e) = &ev {
+            if e.event == rt.edge_sensor.win {
+                rt.pointer_inside_panel = true;
+                rt.reveal_panel();
+                continue;
+            }
+            if Some(e.event) == rt.panel.root.window_id() {
+                rt.pointer_inside_panel = true;
             }
         }
 
-        if let Event::ButtonPress(_) = &ev {
-            hide_tooltip(rt);
+        if let Event::ConfigureNotify(e) = &ev {
+            if e.window != rt.edge_sensor.win
+                && Some(e.window) != rt.panel.root.window_id()
+                && rt.auto_hide
+                && rt.panel_hidden
+            {
+                rt.edge_sensor.raise();
+            }
         }
 
-        if handle_popup_event(rt, &ev) {
+        if let Event::MapNotify(e) = &ev {
+            if e.window != rt.edge_sensor.win
+                && Some(e.window) != rt.panel.root.window_id()
+                && rt.auto_hide
+                && rt.panel_hidden
+            {
+                rt.edge_sensor.raise();
+            }
+        }
+
+        if let Event::PropertyNotify(e) = &ev {
+            if e.window == rt.x11.root
+                && (e.atom == rt.atom_panel_locked || e.atom == rt.atom_widgets_locked)
+            {
+                rt.sync_locks_from_x11();
+                continue;
+            }
+        }
+
+        if rt.panel.handle_widget_hotkeys(&ev, &rt.theme) {
+            flush_panel_commands(rt);
+            continue;
+        }
+
+        if rt.panel.handle_widget_overlays(&ev, &rt.theme) {
+            flush_panel_commands(rt);
             continue;
         }
 
@@ -179,121 +81,101 @@ pub fn handle_x11_events(
                 pending_motion = Some(e);
                 continue;
             }
-            flush_pending_motion(rt, &mut pending_motion);
-            dispatch_to_widgets(rt, &Event::MotionNotify(e));
+            flush_pending_motion(rt, &mut pending_motion, *dragging_panel);
+            dispatch_event(rt, &Event::MotionNotify(e), *dragging_panel);
             continue;
         }
 
-        flush_pending_motion(rt, &mut pending_motion);
-        dispatch_to_widgets(rt, &ev);
+        flush_pending_motion(rt, &mut pending_motion, *dragging_panel);
+        dispatch_event(rt, &ev, *dragging_panel);
 
-        match &ev {
-            Event::LeaveNotify(e) => {
-                if Some(e.event) == rt.panel.root.window_id() {
-                    hide_tooltip(rt);
-                }
+        if let Event::Expose(e) = &ev {
+            if Some(e.window) == rt.panel.root.window_id() {
+                rt.panel.root.invalidate(Invalidate::Recursive);
+            } else {
+                rt.panel.handle_tooltip_expose(e.window, &rt.theme);
             }
-            Event::Expose(e) => {
-                if let Some(tt) = rt.tooltip.as_mut() {
-                    if Some(e.window) == tt.window_id() {
-                        tt.field.invalidate(Invalidate::Recursive);
-                        tt.render_if_dirty(&rt.theme);
-                    }
-                }
-            }
-            _ => {}
         }
 
-        handle_root_window_events(rt, &ev, *dragging_panel);
+        if let Event::ConfigureNotify(e) = &ev {
+            if Some(e.window) == rt.panel.root.window_id() && !*dragging_panel {
+                rt.panel.root.sync_geometry(
+                    e.x as i32,
+                    e.y as i32,
+                    e.width as i32,
+                    e.height as i32,
+                );
+                if rt.panel.refresh_sizes() {
+                    if rt.panel_centered {
+                        rt.sync_panel_window_geometry();
+                        rt.panel.reflow();
+                    }
+                    rt.panel.rerender_all(&rt.theme);
+                }
+            }
+        }
     }
 
-    flush_pending_motion(rt, &mut pending_motion);
+    flush_pending_motion(rt, &mut pending_motion, *dragging_panel);
+    flush_panel_commands(rt);
 
     if rt.panel.is_dirty() {
         let rect = Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h);
         rt.panel.root.layout(rect);
-        rt.panel.render(&rt.theme);
+        if !rt.panel_hidden {
+            rt.panel.render(&rt.theme);
+        }
         rt.panel.root.clear_dirty();
     }
 
     Ok(())
 }
 
-fn dispatch_to_widgets(rt: &mut Runtime, ev: &Event) {
-    let widget_result = match ev {
-        Event::ButtonPress(e) => {
-            let x = e.root_x as i32;
-            let y = e.root_y as i32;
-            Some(rt.panel.dispatch(
-                WidgetEvent::Click { x, y, root_x: x, root_y: y, button: e.detail },
-                &rt.theme,
-            ))
-        }
-        Event::ButtonRelease(e) => {
-            let x = e.root_x as i32;
-            let y = e.root_y as i32;
-            Some(rt.panel.dispatch(
-                WidgetEvent::Release { x, y, root_x: x, root_y: y, button: e.detail },
-                &rt.theme,
-            ))
-        }
-        Event::MotionNotify(e) => {
-            let x = e.root_x as i32;
-            let y = e.root_y as i32;
-            Some(rt.panel.dispatch(
-                WidgetEvent::Hover { x, y, root_x: x, root_y: y },
-                &rt.theme,
-            ))
-        }
-        Event::LeaveNotify(_) => Some(rt.panel.dispatch(WidgetEvent::HoverLeave, &rt.theme)),
-        _ => None,
-    };
-
-    if let Some(result) = widget_result {
-        match result {
-            EventResult::OpenMenu(menu) => {
-                hide_tooltip(rt);
-                close_popup_cleanly(rt);
-                rt.popup = Some(Popup::Menu(menu));
-            }
-            EventResult::OpenPopup(win, spec) => {
-                hide_tooltip(rt);
-                close_popup_cleanly(rt);
-                if let Some(wid) = win.window_id() {
-                    let _ = rt.x11.grab_pointer(wid);
-                }
-                rt.popup = Some(Popup::Window(win, spec));
-            }
-            EventResult::ClosePopup => {
-                close_popup_cleanly(rt);
-            }
-            EventResult::Quit => std::process::exit(0),
-            r if r.needs_render() => {
-                rt.panel.render(&rt.theme);
-                rt.panel.root.clear_dirty();
-            }
-            _ => {}
-        }
+fn flush_pending_motion(
+    rt: &mut Runtime,
+    pending: &mut Option<MotionNotifyEvent>,
+    dragging_panel: bool,
+) {
+    if let Some(e) = pending.take() {
+        dispatch_event(rt, &Event::MotionNotify(e), dragging_panel);
     }
 }
 
-fn handle_root_window_events(rt: &mut Runtime, ev: &Event, dragging_panel: bool) {
-    if let Event::Expose(e) = ev {
-        if Some(e.window) == rt.panel.root.window_id() {
-            rt.panel.root.invalidate(Invalidate::Recursive);
-        }
-    }
-    if let Event::ConfigureNotify(e) = ev {
-        if Some(e.window) == rt.panel.root.window_id() && !dragging_panel {
-            rt.panel.root.sync_geometry(
-                e.x as i32,
-                e.y as i32,
-                e.width as i32,
-                e.height as i32,
+fn dispatch_event(rt: &mut Runtime, ev: &Event, dragging_panel: bool) {
+    let allow_tooltip = !dragging_panel && rt.panel.widget_drag.is_none();
+    match ev {
+        Event::ButtonPress(e) => {
+            if rt.panel.area().contains(e.root_x as i32, e.root_y as i32) {
+                rt.pointer_inside_panel = true;
+            }
+            rt.panel.dispatch_click(
+                e.root_x as i32,
+                e.root_y as i32,
+                e.detail,
+                &rt.theme,
             );
-            if rt.panel.refresh_sizes() {
-                rt.panel.rerender_all(&rt.theme);
+        }
+        Event::MotionNotify(e) => {
+            let rx = e.root_x as i32;
+            let ry = e.root_y as i32;
+            rt.pointer_inside_panel = rt.panel.area().contains(rx, ry);
+            rt.panel.dispatch_hover(
+                rx,
+                ry,
+                allow_tooltip,
+                &rt.theme,
+            );
+        }
+        Event::LeaveNotify(e) => {
+            if Some(e.event) == rt.panel.root.window_id() {
+                let inside = rt.panel.area().contains(e.root_x as i32, e.root_y as i32);
+                rt.pointer_inside_panel = inside;
+                if !inside {
+                    rt.panel.dispatch_leave(&rt.theme);
+                }
             }
         }
+        _ => {}
     }
+    flush_panel_commands(rt);
 }

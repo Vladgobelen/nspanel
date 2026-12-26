@@ -5,7 +5,7 @@ pub mod widgets;
 
 use std::path::{Path, PathBuf};
 
-use mlua::{Lua, Table};
+use nstk::lua::eval_config_file;
 
 use crate::config::widgets::WidgetsConfig;
 use crate::panel::PanelPosition;
@@ -14,6 +14,7 @@ const DEFAULT_CONFIG: &str = include_str!("default.lua");
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub path: PathBuf,
     pub panel: PanelConfig,
     pub theme: ThemeConfig,
     pub widgets: WidgetsConfig,
@@ -23,6 +24,8 @@ pub struct Config {
 pub struct PanelConfig {
     pub height: u16,
     pub position: PanelPosition,
+    pub centered: bool,
+    pub auto_hide: bool,
     pub show_borders: bool,
     pub panel_locked: bool,
     pub widgets_locked: bool,
@@ -39,7 +42,6 @@ pub struct ThemeConfig {
 #[derive(Debug)]
 pub enum ConfigError {
     Io(std::io::Error),
-    Lua(mlua::Error),
     Invalid(String),
 }
 
@@ -47,7 +49,6 @@ impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConfigError::Io(e) => write!(f, "io error: {e}"),
-            ConfigError::Lua(e) => write!(f, "lua error: {e}"),
             ConfigError::Invalid(s) => write!(f, "invalid config: {s}"),
         }
     }
@@ -61,18 +62,12 @@ impl From<std::io::Error> for ConfigError {
     }
 }
 
-impl From<mlua::Error> for ConfigError {
-    fn from(e: mlua::Error) -> Self {
-        ConfigError::Lua(e)
-    }
-}
-
 impl Config {
-    pub fn load_default(lua: &Lua) -> Result<Self, ConfigError> {
+    pub fn load_default() -> Result<Self, ConfigError> {
         if let Ok(p) = std::env::var("NSPANEL_CONFIG") {
             let path = PathBuf::from(p);
             if path.exists() {
-                return Self::load(lua, &path);
+                return Self::load(&path);
             }
             return Err(ConfigError::Invalid(format!(
                 "NSPANEL_CONFIG points to non-existent file: {}",
@@ -84,21 +79,25 @@ impl Config {
         if !user_path.exists() {
             Self::create_user_config(&user_path)?;
         }
-        Self::load(lua, &user_path)
+        Self::load(&user_path)
     }
 
-    pub fn user_config_path() -> Result<PathBuf, ConfigError> {
+    pub fn base_config_dir() -> Result<PathBuf, ConfigError> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
-                return Ok(Path::new(&xdg).join("nspanel/config.lua"));
+                return Ok(Path::new(&xdg).join("nspanel"));
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return Ok(Path::new(&home).join(".config/nspanel/config.lua"));
+            return Ok(Path::new(&home).join(".config/nspanel"));
         }
         Err(ConfigError::Invalid(
             "cannot determine config path: neither XDG_CONFIG_HOME nor HOME is set".into(),
         ))
+    }
+
+    pub fn user_config_path() -> Result<PathBuf, ConfigError> {
+        Ok(Self::base_config_dir()?.join("config.lua"))
     }
 
     fn create_user_config(path: &Path) -> Result<(), ConfigError> {
@@ -106,39 +105,38 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(path, DEFAULT_CONFIG)?;
-        eprintln!("[config] created default config at {}", path.display());
         Ok(())
     }
 
-    pub fn load(lua: &Lua, path: &Path) -> Result<Self, ConfigError> {
-        let env = lua.create_table()?;
-        let meta = lua.create_table()?;
-        meta.set("__index", lua.globals())?;
-        env.set_metatable(Some(meta))?;
-
-        let chunk = lua.load(path).set_environment(env).into_function()?;
-        let table: Table = chunk.call(())?;
-        let mut cfg = parse::from_lua_table(&table)?;
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let lua = nstk::lua::create_engine(&[])
+            .map_err(|e| ConfigError::Invalid(format!("lua init error: {e}")))?;
+        let map = eval_config_file(&lua, path)
+            .map_err(|e| ConfigError::Invalid(format!("config eval error: {e}")))?;
+        let mut cfg = parse::from_config_map(&map, path.to_path_buf())?;
 
         let dir = path
             .parent()
             .map(|p| p.join("widgets"))
             .unwrap_or_else(|| PathBuf::from("widgets"));
 
-        cfg.widgets = WidgetsConfig::load(lua, dir)?;
-
+        cfg.widgets = WidgetsConfig::load(dir)?;
         Ok(cfg)
     }
 
     pub fn save_panel_position(&self, position: &str) -> Result<(), ConfigError> {
-        save::save_panel_position(position)
+        save::save_panel_position(&self.path, position)
     }
 
-    pub fn save_locked_state(
-        &self,
-        panel_locked: bool,
-        widgets_locked: bool,
-    ) -> Result<(), ConfigError> {
-        save::save_locked_state(panel_locked, widgets_locked)
+    pub fn save_panel_centered(&self, centered: bool) -> Result<(), ConfigError> {
+        save::save_panel_centered(&self.path, centered)
+    }
+
+    pub fn save_panel_auto_hide(&self, auto_hide: bool) -> Result<(), ConfigError> {
+        save::save_panel_auto_hide(&self.path, auto_hide)
+    }
+
+    pub fn remove_if_secondary(&self) {
+        save::remove_secondary_instance_dir(&self.path);
     }
 }

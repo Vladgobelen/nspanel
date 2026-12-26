@@ -45,7 +45,6 @@ pub enum ParamValue {
 
 #[derive(Debug, Clone, Default)]
 pub struct WidgetsConfig {
-    #[allow(dead_code)]
     pub dir: PathBuf,
     pub entries: Vec<WidgetEntry>,
     pub prefs: HashMap<String, WidgetPrefs>,

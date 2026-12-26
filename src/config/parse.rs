@@ -1,22 +1,34 @@
-//! Парсинг Lua-таблицы конфига в `Config` (без `widgets`).
+//! Парсинг `ConfigValue` в `Config`.
 
-use mlua::Table;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use nstk::lua::ConfigValue;
 
 use crate::config::widgets::WidgetsConfig;
 use crate::config::{Config, ConfigError, PanelConfig, ThemeConfig};
 use crate::panel::PanelPosition;
 
-pub fn from_lua_table(root: &Table) -> Result<Config, ConfigError> {
-    let panel_t: Table = root
+pub fn from_config_map(
+    root: &HashMap<String, ConfigValue>,
+    path: PathBuf,
+) -> Result<Config, ConfigError> {
+    let panel_t = root
         .get("panel")
-        .map_err(|_| ConfigError::Invalid("missing 'panel' table".into()))?;
-    let height: u16 = panel_t
+        .and_then(|v| v.as_table())
+        .ok_or_else(|| ConfigError::Invalid("missing 'panel' table".into()))?;
+
+    let height = panel_t
         .get("height")
-        .map_err(|_| ConfigError::Invalid("missing 'panel.height'".into()))?;
-    let position_s: String = panel_t
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| ConfigError::Invalid("missing 'panel.height'".into()))? as u16;
+
+    let position_s = panel_t
         .get("position")
-        .map_err(|_| ConfigError::Invalid("missing 'panel.position'".into()))?;
-    let position = match position_s.as_str() {
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ConfigError::Invalid("missing 'panel.position'".into()))?;
+
+    let position = match position_s {
         "top" => PanelPosition::Top,
         "bottom" => PanelPosition::Bottom,
         "left" => PanelPosition::Left,
@@ -27,30 +39,43 @@ pub fn from_lua_table(root: &Table) -> Result<Config, ConfigError> {
             )))
         }
     };
-    let show_borders: bool = panel_t.get("show_borders").unwrap_or(true);
-    let panel_locked: bool = panel_t.get("panel_locked").unwrap_or(true);
-    let widgets_locked: bool = panel_t.get("widgets_locked").unwrap_or(true);
 
-    let theme_t: Table = root
+    let centered = panel_t.get("centered").and_then(|v| v.as_bool()).unwrap_or(false);
+    let auto_hide = panel_t.get("auto_hide").and_then(|v| v.as_bool()).unwrap_or(false);
+    let show_borders = panel_t.get("show_borders").and_then(|v| v.as_bool()).unwrap_or(true);
+    let panel_locked = panel_t.get("panel_locked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let widgets_locked = panel_t.get("widgets_locked").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let theme_t = root
         .get("theme")
-        .map_err(|_| ConfigError::Invalid("missing 'theme' table".into()))?;
-    let bg: u32 = theme_t
+        .and_then(|v| v.as_table())
+        .ok_or_else(|| ConfigError::Invalid("missing 'theme' table".into()))?;
+
+    let bg = theme_t
         .get("bg")
-        .map_err(|_| ConfigError::Invalid("missing 'theme.bg'".into()))?;
-    let fg: u32 = theme_t
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| ConfigError::Invalid("missing 'theme.bg'".into()))? as u32;
+    let fg = theme_t
         .get("fg")
-        .map_err(|_| ConfigError::Invalid("missing 'theme.fg'".into()))?;
-    let font_path: String = theme_t
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| ConfigError::Invalid("missing 'theme.fg'".into()))? as u32;
+    let font_path = theme_t
         .get("font")
-        .map_err(|_| ConfigError::Invalid("missing 'theme.font'".into()))?;
-    let font_size: f32 = theme_t
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ConfigError::Invalid("missing 'theme.font'".into()))?
+        .to_string();
+    let font_size = theme_t
         .get("font_size")
-        .map_err(|_| ConfigError::Invalid("missing 'theme.font_size'".into()))?;
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| ConfigError::Invalid("missing 'theme.font_size'".into()))? as f32;
 
     Ok(Config {
+        path,
         panel: PanelConfig {
             height,
             position,
+            centered,
+            auto_hide,
             show_borders,
             panel_locked,
             widgets_locked,

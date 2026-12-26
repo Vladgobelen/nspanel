@@ -5,7 +5,8 @@ use nstk::field::Invalidate;
 use nstk::geometry::Rect;
 use x11rb::protocol::Event;
 
-use crate::app::geometry::{nearest_edge, panel_rect_for, position_str};
+use crate::app::autohide::edge_sensor_rect;
+use crate::app::geometry::{centered_panel_rect_for, nearest_edge, panel_rect_for, position_str};
 use crate::app::runtime::Runtime;
 use crate::panel::PanelPosition;
 
@@ -50,14 +51,18 @@ pub fn handle_panel_drag(
                 let _ = rt.x11.ungrab_pointer();
                 let rx = e.root_x as i32;
                 let ry = e.root_y as i32;
+                rt.pointer_inside_panel = rt.panel.area().contains(rx, ry);
                 let cursor_rect = Rect::new(rx, ry, 1, 1);
                 let edge = nearest_edge(cursor_rect, rt.screen_w, rt.screen_h);
                 apply_panel_edge(rt, edge);
-                set_panel_strut(rt, edge);
-                let pos_str = position_str(edge);
-                if let Err(err) = rt.config.save_panel_position(pos_str) {
-                    eprintln!("[config] save_panel_position error: {err}");
+                if rt.auto_hide {
+                    let _ = rt.panel.root.clear_strut();
+                } else {
+                    set_panel_strut(rt, edge);
                 }
+                let pos_str = position_str(edge);
+                let _ = rt.config.save_panel_position(pos_str);
+                rt.sync_host_state();
                 rt.panel.render(&rt.theme);
                 rt.panel.root.clear_dirty();
                 return true;
@@ -74,7 +79,12 @@ fn apply_panel_edge(rt: &mut Runtime, edge: PanelPosition) {
     }
 
     let thickness = rt.config.panel.height as i32;
-    let rect = panel_rect_for(edge, thickness, rt.screen_w, rt.screen_h);
+    let rect = if rt.panel_centered {
+        let content_len = rt.panel.content_length();
+        centered_panel_rect_for(edge, thickness, content_len, rt.screen_w, rt.screen_h)
+    } else {
+        panel_rect_for(edge, thickness, rt.screen_w, rt.screen_h)
+    };
     let (tl, tr, br, bl) = edge_corner_radii(position_str(edge), 6);
 
     rt.panel.root.set_position(rect.x, rect.y);
@@ -103,13 +113,18 @@ fn apply_panel_edge(rt: &mut Runtime, edge: PanelPosition) {
                 } else {
                     field.unlock_drag();
                 }
-                w.set_panel_position(edge, field, &rt.theme);
+                w.set_panel_position(edge);
                 w.refresh_size(field, panel_len, panel_thick, vertical);
                 w.render(field, &rt.theme);
             }
         }
     }
 
+    if rt.panel_centered {
+        rt.sync_panel_window_geometry();
+    }
+    let s_rect = edge_sensor_rect(edge, rt.panel.area(), rt.screen_w, rt.screen_h);
+    rt.edge_sensor.set_rect(s_rect);
     rt.panel.reflow();
     rt.panel.root.layout(Rect::new(0, 0, rt.panel.root.w, rt.panel.root.h));
     rt.panel.root.invalidate(Invalidate::Recursive);
@@ -117,11 +132,12 @@ fn apply_panel_edge(rt: &mut Runtime, edge: PanelPosition) {
 
 fn set_panel_strut(rt: &mut Runtime, edge: PanelPosition) {
     let thickness = rt.config.panel.height as u32;
+    let area = rt.panel.area();
     let (strut_edge, length) = match edge {
-        PanelPosition::Top => (2u32, rt.screen_w as u32),
-        PanelPosition::Bottom => (3, rt.screen_w as u32),
-        PanelPosition::Left => (0, rt.screen_h as u32),
-        PanelPosition::Right => (1, rt.screen_h as u32),
+        PanelPosition::Top => (2u32, area.w as u32),
+        PanelPosition::Bottom => (3, area.w as u32),
+        PanelPosition::Left => (0, area.h as u32),
+        PanelPosition::Right => (1, area.h as u32),
     };
     let _ = rt.panel.root.set_strut(strut_edge, thickness, length);
 }

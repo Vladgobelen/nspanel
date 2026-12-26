@@ -5,7 +5,7 @@ use nstk::{Field, Rect};
 use super::super::Panel;
 
 impl Panel {
-    pub(super) fn field_size(fields: &[Box<Field>], idx: usize, vertical: bool) -> i32 {
+    pub(crate) fn field_size(fields: &[Box<Field>], idx: usize, vertical: bool) -> i32 {
         let f = &fields[idx];
         if vertical { f.h } else { f.w }
     }

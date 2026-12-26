@@ -39,6 +39,9 @@ pub fn handle_widget_drag(rt: &mut Runtime, ev: &Event) -> bool {
                 let y = e.root_y as i32;
 
                 if let Some(prefs) = rt.panel.handle_release(x, y) {
+                    if rt.panel_centered {
+                        rt.sync_panel_window_geometry();
+                    }
                     rt.panel.reflow();
                     if let Err(err) = rt.config.widgets.save_all(&prefs) {
                         eprintln!("[drag-release] save_all FAILED: {err}");

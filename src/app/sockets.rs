@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use nstk::field::Invalidate;
 
-use crate::app::r#loop::menu_actions::apply_menu_action;
+use crate::app::r#loop::menu_actions::flush_panel_commands;
 use crate::app::runtime::Runtime;
 use crate::bridge::ipc::UnixStreamClient;
 
@@ -46,19 +46,22 @@ pub fn handle_socket(
         }
 
         rt.panel.notify_socket_frames(&frames, &rt.theme);
-        apply_menu_action(rt);
+        flush_panel_commands(rt);
 
         if rt.panel.refresh_sizes() {
+            if rt.panel_centered {
+                rt.sync_panel_window_geometry();
+                rt.panel.reflow();
+            }
             rt.panel.rerender_all(&rt.theme);
             rt.panel.root.invalidate(Invalidate::Recursive);
             resized = true;
         }
 
-        let _ = rt.lua.gc_step();
+        let _ = rt.host.engine.gc_step();
     }
 
     if is_disc {
-        eprintln!("[sockets] bridge socket disconnected (EOF/err), scheduling recovery");
         *socket = None;
         rt.panel.set_shared_socket(None);
     }

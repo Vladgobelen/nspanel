@@ -1,5 +1,6 @@
 //! Приложение: точка входа, runtime, poll-цикл, события.
 
+pub mod autohide;
 pub mod geometry;
 pub mod r#loop;
 pub mod reconnect;
