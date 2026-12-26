@@ -90,8 +90,8 @@ impl Panel {
 
     pub fn handle_release(
         &mut self,
-        _x: i32,
-        _y: i32,
+        x: i32,
+        y: i32,
     ) -> Option<HashMap<String, WidgetPrefs>> {
         if self.widget_drag.is_none() {
             return None;
@@ -101,6 +101,21 @@ impl Panel {
         let prefs = self.finish_widget_drag();
         self.reflow();
         self.restore_overlays(&hidden);
+
+        let area = self.area();
+        let inside = area.contains(x, y);
+        let lx = x - area.x;
+        let ly = y - area.y;
+        for child in self.root.children[self.panel_idx].children.iter_mut() {
+            child.handle_release(1, x, y, None);
+            if inside {
+                let _ = child.handle_hover(lx - child.x, ly - child.y);
+            } else {
+                let _ = child.handle_hover(-1, -1);
+            }
+        }
+        self.root.mark_dirty();
+
         Some(prefs)
     }
 

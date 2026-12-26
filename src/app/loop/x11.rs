@@ -140,17 +140,35 @@ pub fn handle_x11_events(
     Ok(())
 }
 
+fn dispatch_widget_custom(rt: &mut Runtime, idx: usize, msg: &str) {
+    if idx >= rt.panel.widgets.len() {
+        return;
+    }
+    let field = &mut rt.panel.root.children[rt.panel.panel_idx].children[idx];
+    if rt.panel.widgets[idx].handle_custom(field, msg, &rt.theme) {
+        field.invalidate(Invalidate::Recursive);
+        rt.panel.root.mark_dirty();
+    }
+    flush_panel_commands(rt);
+}
+
+fn clear_last_dnd_hover(rt: &mut Runtime) {
+    if let Some(prev_idx) = rt.last_dnd_hover.take() {
+        dispatch_widget_custom(rt, prev_idx, "dnd_leave");
+    }
+}
+
 fn handle_xdnd_message(rt: &mut Runtime, e: &ClientMessageEvent) -> bool {
     let data = e.data.as_data32();
 
     if e.type_ == rt.xdnd.enter {
         rt.pointer_inside_panel = true;
-        rt.last_dnd_hover = None;
+        clear_last_dnd_hover(rt);
         return true;
     }
 
     if e.type_ == rt.xdnd.leave {
-        rt.last_dnd_hover = None;
+        clear_last_dnd_hover(rt);
         return true;
     }
 
@@ -165,24 +183,16 @@ fn handle_xdnd_message(rt: &mut Runtime, e: &ClientMessageEvent) -> bool {
         let lx = rx - area.x;
         let ly = ry - area.y;
 
-        if let Some(idx) = rt.panel.widget_index_at(lx, ly) {
-            let (wlx, wly) = rt.panel.local_at(idx, lx, ly);
-            let slot_x = wlx / 28;
-            let slot_y = wly / 28;
-            let hover_key = (idx, slot_x, slot_y);
+        let cur_idx = rt.panel.widget_index_at(lx, ly);
+        if rt.last_dnd_hover != cur_idx {
+            clear_last_dnd_hover(rt);
+            rt.last_dnd_hover = cur_idx;
+        }
 
-            if rt.last_dnd_hover != Some(hover_key) {
-                rt.last_dnd_hover = Some(hover_key);
-                let msg = format!("dnd_hover:{}:{}", wlx, wly);
-                let field = &mut rt.panel.root.children[rt.panel.panel_idx].children[idx];
-                if rt.panel.widgets[idx].handle_custom(field, &msg, &rt.theme) {
-                    field.invalidate(Invalidate::Recursive);
-                    rt.panel.root.mark_dirty();
-                }
-                flush_panel_commands(rt);
-            }
-        } else {
-            rt.last_dnd_hover = None;
+        if let Some(idx) = cur_idx {
+            let (wlx, wly) = rt.panel.local_at(idx, lx, ly);
+            let msg = format!("dnd_hover:{wlx}:{wly}");
+            dispatch_widget_custom(rt, idx, &msg);
         }
 
         if let Some(panel_wid) = rt.panel.root.window_id() {
@@ -200,7 +210,7 @@ fn handle_xdnd_message(rt: &mut Runtime, e: &ClientMessageEvent) -> bool {
     }
 
     if e.type_ == rt.xdnd.drop {
-        rt.last_dnd_hover = None;
+        clear_last_dnd_hover(rt);
         let source_win = data[0];
         if let Some(panel_wid) = rt.panel.root.window_id() {
             let finished = ClientMessageEvent::new(

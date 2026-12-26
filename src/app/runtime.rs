@@ -52,7 +52,7 @@ pub struct Runtime {
     pub atom_panel_locked: u32,
     pub atom_widgets_locked: u32,
     pub xdnd: XdndAtoms,
-    pub last_dnd_hover: Option<(usize, i32, i32)>,
+    pub last_dnd_hover: Option<usize>,
 }
 
 impl Runtime {
