@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -222,6 +223,14 @@ impl PanelWidget {
 
     pub fn layer(&self) -> i32 {
         self.inner.layer()
+    }
+
+    pub fn timer_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.inner.timer_fd()
+    }
+
+    pub fn handle_timer(&mut self, field: &mut Field, theme: &Theme) -> bool {
+        self.inner.handle_timer(field, theme)
     }
 
     pub fn has_open_overlay(&self) -> bool {
