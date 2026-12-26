@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nstk::lua::{eval_config_file, ConfigValue, ScriptEngine};
 
@@ -62,13 +63,26 @@ impl WidgetsConfig {
     }
 }
 
+fn default_side_for_id(id: &str) -> Side {
+    match id {
+        "clock" | "tray" | "volume" | "keyboard_layout" | "brightness" => Side::Right,
+        _ => Side::Left,
+    }
+}
+
 fn load_one(
     lua: &ScriptEngine,
     dir_name: &str,
     config_path: &Path,
     widget_path: Option<PathBuf>,
 ) -> Result<WidgetEntry, Box<dyn std::error::Error>> {
-    let t = eval_config_file(lua, config_path)?;
+    let t = match eval_config_file(lua, config_path) {
+        Ok(map) if !map.is_empty() => map,
+        _ => {
+            std::thread::sleep(Duration::from_millis(10));
+            eval_config_file(lua, config_path)?
+        }
+    };
 
     let id = t
         .get("id")
@@ -78,10 +92,10 @@ fn load_one(
         .to_string();
 
     let type_name = t.get("type").and_then(|v| v.as_str()).map(String::from);
-    let side_s = t.get("side").and_then(|v| v.as_str()).unwrap_or("left");
-    let side = match side_s {
-        "right" => Side::Right,
-        _ => Side::Left,
+    let side = match t.get("side").and_then(|v| v.as_str()) {
+        Some("right") => Side::Right,
+        Some("left") => Side::Left,
+        _ => default_side_for_id(&id),
     };
     let priority = t
         .get("priority")
