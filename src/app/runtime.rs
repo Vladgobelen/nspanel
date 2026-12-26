@@ -20,6 +20,17 @@ use crate::config::Config;
 use crate::panel::{Panel, PanelPosition};
 use crate::widget::WidgetHost;
 
+#[derive(Debug, Clone, Copy)]
+pub struct XdndAtoms {
+    pub aware: u32,
+    pub enter: u32,
+    pub position: u32,
+    pub status: u32,
+    pub leave: u32,
+    pub drop: u32,
+    pub finished: u32,
+}
+
 pub struct Runtime {
     pub host: WidgetHost,
     pub x11: Rc<X11Backend>,
@@ -40,6 +51,8 @@ pub struct Runtime {
     pub shared_socket: Option<Rc<RefCell<UnixStreamClient>>>,
     pub atom_panel_locked: u32,
     pub atom_widgets_locked: u32,
+    pub xdnd: XdndAtoms,
+    pub last_dnd_hover: Option<(usize, i32, i32)>,
 }
 
 impl Runtime {

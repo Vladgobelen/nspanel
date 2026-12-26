@@ -11,11 +11,14 @@ use nstk::x11::window::WindowType;
 use nstk::x11::X11Backend;
 use nstk::{Color, Field};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
+use x11rb::protocol::xproto::{
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, PropMode,
+};
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::app::autohide::{edge_sensor_rect, EdgeSensor};
 use crate::app::geometry::{panel_rect_for, position_str};
-use crate::app::runtime::Runtime;
+use crate::app::runtime::{Runtime, XdndAtoms};
 use crate::bridge::connect::socket_path;
 use crate::config::save::list_secondary_instance_configs;
 use crate::config::Config;
@@ -26,11 +29,11 @@ impl Runtime {
     pub fn setup() -> Result<Self, Box<dyn std::error::Error>> {
         let is_primary = std::env::var_os("NSPANEL_CONFIG").is_none();
 
-        let (x11, screen_w, screen_h, atom_panel_locked, atom_widgets_locked) = setup_x11()?;
+        let (x11, screen_w, screen_h, atom_panel_locked, atom_widgets_locked, xdnd) = setup_x11()?;
         let config = Config::load_default()?;
         let host = WidgetHost::new(config.widgets.dir.clone())?;
         let theme = setup_theme(&config)?;
-        let mut panel = setup_panel(&config, &theme, Rc::clone(&x11), screen_w, screen_h)?;
+        let mut panel = setup_panel(&config, &theme, Rc::clone(&x11), screen_w, screen_h, &xdnd)?;
         setup_widgets(&host, &config, &theme, Rc::clone(&x11), &mut panel);
 
         let bridge_path = socket_path();
@@ -66,6 +69,8 @@ impl Runtime {
             shared_socket: None,
             atom_panel_locked,
             atom_widgets_locked,
+            xdnd,
+            last_dnd_hover: None,
         };
         if rt.panel_centered || rt.auto_hide {
             rt.sync_panel_window_geometry();
@@ -118,9 +123,10 @@ fn setup_theme(config: &Config) -> Result<Theme, Box<dyn std::error::Error>> {
     })
 }
 
-fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32, u32, u32), Box<dyn std::error::Error>> {
+fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32, u32, u32, XdndAtoms), Box<dyn std::error::Error>>
+{
     let x11 = Rc::new(X11Backend::new()?);
-    let (atom_panel_locked, atom_widgets_locked) = {
+    let (atom_panel_locked, atom_widgets_locked, xdnd) = {
         let conn = x11.conn.borrow();
         let _ = conn.change_window_attributes(
             x11.root,
@@ -132,11 +138,27 @@ fn setup_x11() -> Result<(Rc<X11Backend>, i32, i32, u32, u32), Box<dyn std::erro
             .intern_atom(false, b"_NSPANEL_WIDGETS_LOCKED")?
             .reply()?
             .atom;
+        let xdnd = XdndAtoms {
+            aware: conn.intern_atom(false, b"XdndAware")?.reply()?.atom,
+            enter: conn.intern_atom(false, b"XdndEnter")?.reply()?.atom,
+            position: conn.intern_atom(false, b"XdndPosition")?.reply()?.atom,
+            status: conn.intern_atom(false, b"XdndStatus")?.reply()?.atom,
+            leave: conn.intern_atom(false, b"XdndLeave")?.reply()?.atom,
+            drop: conn.intern_atom(false, b"XdndDrop")?.reply()?.atom,
+            finished: conn.intern_atom(false, b"XdndFinished")?.reply()?.atom,
+        };
         let _ = conn.flush();
-        (a_pl, a_wl)
+        (a_pl, a_wl, xdnd)
     };
     let (sw, sh) = x11.screen_size();
-    Ok((x11, sw as i32, sh as i32, atom_panel_locked, atom_widgets_locked))
+    Ok((
+        x11,
+        sw as i32,
+        sh as i32,
+        atom_panel_locked,
+        atom_widgets_locked,
+        xdnd,
+    ))
 }
 
 fn setup_panel(
@@ -145,6 +167,7 @@ fn setup_panel(
     x11: Rc<X11Backend>,
     screen_w: i32,
     screen_h: i32,
+    xdnd: &XdndAtoms,
 ) -> Result<Panel, Box<dyn std::error::Error>> {
     let thickness = config.panel.height as i32;
     let position = config.panel.position;
@@ -163,6 +186,18 @@ fn setup_panel(
     root.set_title("nspanel")?;
     root.set_bg(Some(theme.bg));
     root.set_border_radius_each(tl, tr, br, bl);
+
+    if let Some(wid) = root.window_id() {
+        let conn = x11.conn.borrow();
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            wid,
+            xdnd.aware,
+            AtomEnum::ATOM,
+            &[5u32],
+        );
+        let _ = conn.flush();
+    }
 
     if config.panel.auto_hide {
         let _ = root.clear_strut();

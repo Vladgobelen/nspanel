@@ -1,8 +1,11 @@
-//! Чтение X11-событий и передача их в панель и виджеты `nstk`.
+//! Чтение X11-событий и передача их в панель и виджеты `nstk` (включая XDND).
 
 use nstk::field::Invalidate;
 use nstk::geometry::Rect;
-use x11rb::protocol::xproto::MotionNotifyEvent;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask, MotionNotifyEvent,
+};
 use x11rb::protocol::Event;
 
 use crate::app::runtime::Runtime;
@@ -18,6 +21,12 @@ pub fn handle_x11_events(
     let mut pending_motion: Option<MotionNotifyEvent> = None;
 
     while let Some(ev) = rt.x11.poll_event()? {
+        if let Event::ClientMessage(e) = &ev {
+            if handle_xdnd_message(rt, e) {
+                continue;
+            }
+        }
+
         if let Event::EnterNotify(e) = &ev {
             if e.event == rt.edge_sensor.win {
                 rt.pointer_inside_panel = true;
@@ -129,6 +138,85 @@ pub fn handle_x11_events(
     }
 
     Ok(())
+}
+
+fn handle_xdnd_message(rt: &mut Runtime, e: &ClientMessageEvent) -> bool {
+    let data = e.data.as_data32();
+
+    if e.type_ == rt.xdnd.enter {
+        rt.pointer_inside_panel = true;
+        rt.last_dnd_hover = None;
+        return true;
+    }
+
+    if e.type_ == rt.xdnd.leave {
+        rt.last_dnd_hover = None;
+        return true;
+    }
+
+    if e.type_ == rt.xdnd.position {
+        rt.pointer_inside_panel = true;
+        let source_win = data[0];
+        let packed_xy = data[2];
+        let rx = (packed_xy >> 16) as i16 as i32;
+        let ry = (packed_xy & 0xFFFF) as i16 as i32;
+
+        let area = rt.panel.area();
+        let lx = rx - area.x;
+        let ly = ry - area.y;
+
+        if let Some(idx) = rt.panel.widget_index_at(lx, ly) {
+            let (wlx, wly) = rt.panel.local_at(idx, lx, ly);
+            let slot_x = wlx / 28;
+            let slot_y = wly / 28;
+            let hover_key = (idx, slot_x, slot_y);
+
+            if rt.last_dnd_hover != Some(hover_key) {
+                rt.last_dnd_hover = Some(hover_key);
+                let msg = format!("dnd_hover:{}:{}", wlx, wly);
+                let field = &mut rt.panel.root.children[rt.panel.panel_idx].children[idx];
+                if rt.panel.widgets[idx].handle_custom(field, &msg, &rt.theme) {
+                    field.invalidate(Invalidate::Recursive);
+                    rt.panel.root.mark_dirty();
+                }
+                flush_panel_commands(rt);
+            }
+        } else {
+            rt.last_dnd_hover = None;
+        }
+
+        if let Some(panel_wid) = rt.panel.root.window_id() {
+            let status = ClientMessageEvent::new(
+                32,
+                source_win,
+                rt.xdnd.status,
+                ClientMessageData::from([panel_wid, 0u32, 0u32, 0u32, 0u32]),
+            );
+            let conn = rt.x11.conn.borrow();
+            let _ = conn.send_event(false, source_win, EventMask::NO_EVENT, status);
+            let _ = conn.flush();
+        }
+        return true;
+    }
+
+    if e.type_ == rt.xdnd.drop {
+        rt.last_dnd_hover = None;
+        let source_win = data[0];
+        if let Some(panel_wid) = rt.panel.root.window_id() {
+            let finished = ClientMessageEvent::new(
+                32,
+                source_win,
+                rt.xdnd.finished,
+                ClientMessageData::from([panel_wid, 0u32, 0u32, 0u32, 0u32]),
+            );
+            let conn = rt.x11.conn.borrow();
+            let _ = conn.send_event(false, source_win, EventMask::NO_EVENT, finished);
+            let _ = conn.flush();
+        }
+        return true;
+    }
+
+    false
 }
 
 fn flush_pending_motion(
