@@ -67,12 +67,12 @@ pub fn handle_x11_events(
             }
         }
 
-        if rt.panel.handle_widget_hotkeys(&ev, &rt.theme) {
+        if rt.panel.handle_widget_overlays(&ev, &rt.theme) {
             flush_panel_commands(rt);
             continue;
         }
 
-        if rt.panel.handle_widget_overlays(&ev, &rt.theme) {
+        if rt.panel.handle_widget_hotkeys(&ev, &rt.theme) {
             flush_panel_commands(rt);
             continue;
         }
